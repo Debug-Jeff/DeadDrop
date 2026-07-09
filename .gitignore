@@ -1,15 +1,26 @@
 *.iml
 .gradle
+.kotlin
 /local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
+local.properties
+/.idea/
 .DS_Store
+Thumbs.db
 /build
 /captures
 .externalNativeBuild
 .cxx
-local.properties
+*.hprof
+*.log
+
+# signing secrets, never commit these
+*.jks
+*.keystore
+key.properties
+
+# local env/secrets
+.env
+.env.*
+
+# Claude Code local config and session data
+.claude/
