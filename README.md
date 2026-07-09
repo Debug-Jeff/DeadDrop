@@ -43,7 +43,7 @@ Android Studio, or from the command line:
 ./gradlew assembleDebug
 ```
 
-Requires Android 12 (SDK 31) or newer.
+Requires Android 13 (SDK 33) or newer.
 
 ## License
 
