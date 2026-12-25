@@ -2,25 +2,25 @@ package io.github.debugjeff.deaddrop.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Base surfaces
-val SurfaceBase = Color(0xFF0A0B12)
-val SurfaceCard = Color(0xD8121420)
+// Base surfaces — matte carbon obsidian & slate
+val SurfaceBase = Color(0xFF0A0D0C)
+val SurfaceCard = Color(0xD8121816)
 
-// Ambient glow, deep indigo bleeding toward a brighter blue
-val GlowIndigo = Color(0xFF1A2F6B)
-val GlowBlue = Color(0xFF3D5CE0)
+// Ambient glow — understated oxidized teal-slate (zero purple/indigo)
+val GlowIndigo = Color(0xFF102A24)
+val GlowBlue = Color(0xFF1D4E42)
 
-// Accent gradient used on primary buttons and highlights
-val AccentBlue = Color(0xFF4C6FFF)
-val AccentViolet = Color(0xFF7B5CF0)
+// Primary hardware-vault accent (deep emerald-teal gradient)
+val AccentBlue = Color(0xFF1E8E72)
+val AccentViolet = Color(0xFF156954)
 
 // Text
-val TextPrimary = Color(0xFFEDEEF5)
-val TextSecondary = Color(0xFF8B92A8)
+val TextPrimary = Color(0xFFEDF2F0)
+val TextSecondary = Color(0xFF8B9C95)
 
-// Glass card border, brighter at the top edge like light catching glass
-val BorderGlassTop = Color(0x338FB8FF)
-val BorderGlassBottom = Color(0x148FB8FF)
+// Glass card border, subtle brushed edge light
+val BorderGlassTop = Color(0x337ADBC2)
+val BorderGlassBottom = Color(0x147ADBC2)
 
 val StatusError = Color(0xFFFF6B6B)
 val StatusSuccess = Color(0xFF5FD9A0)

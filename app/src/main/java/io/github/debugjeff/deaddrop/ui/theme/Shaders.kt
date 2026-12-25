@@ -19,11 +19,11 @@ const val AmbientGlowShader = """
     uniform float2 iOrigin;
 
     half3 palette(float t) {
-        half3 indigo = half3(0.102, 0.184, 0.420);
-        half3 blue   = half3(0.298, 0.435, 1.000);
-        half3 violet = half3(0.482, 0.361, 0.941);
-        half3 c = mix(indigo, blue, smoothstep(0.0, 0.6, t));
-        c = mix(c, violet, smoothstep(0.5, 1.0, t));
+        half3 pine  = half3(0.055, 0.145, 0.125);
+        half3 slate = half3(0.095, 0.270, 0.225);
+        half3 sage  = half3(0.140, 0.365, 0.295);
+        half3 c = mix(pine, slate, smoothstep(0.0, 0.6, t));
+        c = mix(c, sage, smoothstep(0.5, 1.0, t));
         return c;
     }
 
