@@ -1,7 +1,11 @@
 package io.github.debugjeff.deaddrop.ui.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,16 +27,23 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import io.github.debugjeff.deaddrop.ui.theme.AccentBlue
 import io.github.debugjeff.deaddrop.ui.theme.AccentViolet
 import io.github.debugjeff.deaddrop.ui.theme.GlassCard
+import io.github.debugjeff.deaddrop.ui.theme.Motion
+import io.github.debugjeff.deaddrop.ui.theme.StatusSuccess
 import io.github.debugjeff.deaddrop.ui.theme.TextPrimary
 import io.github.debugjeff.deaddrop.ui.theme.TextSecondary
 
@@ -43,8 +54,8 @@ enum class MainTab(val label: String, val icon: ImageVector) {
 }
 
 /**
- * Floating frosted-glass bottom dock matching DeadDrop's obsidian/emerald
- * theme, paired with a quick-compose button when on the Notes tab.
+ * Floating frosted-glass bottom dock with animated emerald tab pills, tactile
+ * haptics, and a spring-scaled quick-compose action button.
  */
 @Composable
 fun BottomDock(
@@ -53,6 +64,8 @@ fun BottomDock(
     onNewNote: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val haptic = LocalHapticFeedback.current
+
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -68,26 +81,38 @@ fun BottomDock(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(horizontal = 8.dp, vertical = 7.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 MainTab.entries.forEach { tab ->
                     val selected = tab == selectedTab
-                    val tint = if (selected) AccentBlue else TextSecondary
+                    val pillBg by animateColorAsState(
+                        targetValue = if (selected) AccentBlue.copy(alpha = 0.22f) else Color.Transparent,
+                        label = "tab-bg",
+                    )
+                    val iconTint by animateColorAsState(
+                        targetValue = if (selected) StatusSuccess else TextSecondary,
+                        label = "tab-tint",
+                    )
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(if (selected) AccentBlue.copy(alpha = 0.14f) else Color.Transparent)
-                            .clickable { onSelectTab(tab) }
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(pillBg)
+                            .clickable {
+                                if (!selected) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelectTab(tab)
+                                }
+                            }
                             .padding(horizontal = 16.dp, vertical = 8.dp),
                     ) {
                         Icon(
                             imageVector = tab.icon,
                             contentDescription = tab.label,
-                            tint = tint,
-                            modifier = Modifier.size(22.dp),
+                            tint = iconTint,
+                            modifier = Modifier.size(21.dp),
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
@@ -101,13 +126,31 @@ fun BottomDock(
         }
 
         if (onNewNote != null) {
+            val interactionSource = remember { MutableInteractionSource() }
+            val pressed by interactionSource.collectIsPressedAsState()
+            val scale by animateFloatAsState(
+                targetValue = if (pressed) Motion.PressedScale else 1f,
+                animationSpec = Motion.PressSpring,
+                label = "fab-scale",
+            )
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .size(58.dp)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                    }
                     .clip(CircleShape)
                     .background(Brush.linearGradient(listOf(AccentBlue, AccentViolet)))
-                    .clickable(onClick = onNewNote),
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onNewNote()
+                        },
+                    ),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Add,

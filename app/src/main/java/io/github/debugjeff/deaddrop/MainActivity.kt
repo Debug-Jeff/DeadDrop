@@ -4,6 +4,11 @@ import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -109,7 +114,6 @@ private fun DeadDropApp(container: DeadDropContainer) {
                 popUpTo(navController.graph.findStartDestination().id) { inclusive = true }
                 launchSingleTop = true
             }
-            // If an in-memory editor draft survived background auto-lock, restore it immediately.
             container.activeEditorDraft?.let { draft ->
                 val target = draft.noteId?.let { Routes.editNote(it) } ?: Routes.NoteEditorNew
                 navController.navigate(target)
@@ -126,7 +130,6 @@ private fun DeadDropApp(container: DeadDropContainer) {
         }
     }
 
-    // If background auto-lock cleared the session while on an authenticated route, return to Auth.
     LaunchedEffect(session.appUnlocked, isWiping) {
         if (isWiping) return@LaunchedEffect
         val currentRoute = navController.currentBackStackEntry?.destination?.route
@@ -143,7 +146,12 @@ private fun DeadDropApp(container: DeadDropContainer) {
         }
     }
 
-    NavHost(navController = navController, startDestination = Routes.Splash) {
+    NavHost(
+        navController = navController,
+        startDestination = Routes.Splash,
+        enterTransition = { fadeIn(tween(200)) },
+        exitTransition = { fadeOut(tween(150)) },
+    ) {
         composable(Routes.Splash) {
             SplashScreen(
                 onFinished = {
@@ -171,55 +179,64 @@ private fun DeadDropApp(container: DeadDropContainer) {
             }
             AmbientBackground(glowAlignment = glowAlignment) {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    when (selectedTab) {
-                        MainTab.Notes -> NotesListScreen(
-                            notes = notes,
-                            session = session,
-                            onOpenNote = { id -> navController.navigate(Routes.editNote(id)) },
-                            onNewNote = {
-                                container.clearEditorDraft()
-                                navController.navigate(Routes.NoteEditorNew)
-                            },
-                            onRequestVaultUnlock = { showVaultUnlockDialog = true },
-                            onLockVault = {
-                                container.proximityVerifier.resetToIdle()
-                                container.vaultKeyManager.lockVault()
-                            },
-                            onLockApp = { lockAndReturnToAuth() },
-                        )
-                        MainTab.Devices -> DevicesScreen(
-                            devices = devices,
-                            session = session,
-                            verifier = container.proximityVerifier,
-                            beaconServer = container.beaconServer,
-                            deviceRepository = container.pairedDeviceRepository,
-                            onLockVault = { container.vaultKeyManager.lockVault() },
-                            onPairNewDevice = { navController.navigate(Routes.PairDevice) },
-                        )
-                        MainTab.Settings -> SettingsScreen(
-                            session = session,
-                            pinRepository = container.pinRepository,
-                            keyManager = container.vaultKeyManager,
-                            deviceRepository = container.pairedDeviceRepository,
-                            onRequestVaultUnlock = { showVaultUnlockDialog = true },
-                            onWipeAll = {
-                                if (!isWiping) {
-                                    isWiping = true
-                                    scope.launch {
-                                        try {
-                                            container.wipeAllData()
-                                            selectedTab = MainTab.Notes
-                                            navController.navigate(Routes.OnboardingWelcome) {
-                                                popUpTo(navController.graph.findStartDestination().id) { inclusive = true }
-                                                launchSingleTop = true
+                    AnimatedContent(
+                        targetState = selectedTab,
+                        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                        label = "main-tab-content",
+                    ) { tab ->
+                        when (tab) {
+                            MainTab.Notes -> NotesListScreen(
+                                notes = notes,
+                                session = session,
+                                onOpenNote = { id -> navController.navigate(Routes.editNote(id)) },
+                                onNewNote = {
+                                    container.clearEditorDraft()
+                                    navController.navigate(Routes.NoteEditorNew)
+                                },
+                                onDeleteNote = { id ->
+                                    scope.launch { container.noteRepository.deleteNote(id) }
+                                },
+                                onRequestVaultUnlock = { showVaultUnlockDialog = true },
+                                onLockVault = {
+                                    container.proximityVerifier.resetToIdle()
+                                    container.vaultKeyManager.lockVault()
+                                },
+                                onLockApp = { lockAndReturnToAuth() },
+                            )
+                            MainTab.Devices -> DevicesScreen(
+                                devices = devices,
+                                session = session,
+                                verifier = container.proximityVerifier,
+                                beaconServer = container.beaconServer,
+                                deviceRepository = container.pairedDeviceRepository,
+                                onLockVault = { container.vaultKeyManager.lockVault() },
+                                onPairNewDevice = { navController.navigate(Routes.PairDevice) },
+                            )
+                            MainTab.Settings -> SettingsScreen(
+                                session = session,
+                                pinRepository = container.pinRepository,
+                                keyManager = container.vaultKeyManager,
+                                deviceRepository = container.pairedDeviceRepository,
+                                onRequestVaultUnlock = { showVaultUnlockDialog = true },
+                                onWipeAll = {
+                                    if (!isWiping) {
+                                        isWiping = true
+                                        scope.launch {
+                                            try {
+                                                container.wipeAllData()
+                                                selectedTab = MainTab.Notes
+                                                navController.navigate(Routes.OnboardingWelcome) {
+                                                    popUpTo(navController.graph.findStartDestination().id) { inclusive = true }
+                                                    launchSingleTop = true
+                                                }
+                                            } finally {
+                                                isWiping = false
                                             }
-                                        } finally {
-                                            isWiping = false
                                         }
                                     }
-                                }
-                            },
-                        )
+                                },
+                            )
+                        }
                     }
 
                     BottomDock(
