@@ -3,17 +3,13 @@ package io.github.debugjeff.deaddrop.ble
 import java.util.UUID
 
 /**
- * BLE GATT protocol constants for DeadDrop's cryptographic proximity handshake.
+ * BLE GATT protocol constants and framing helpers for DeadDrop's cryptographic
+ * proximity handshake.
  *
- * Flow:
- * 1. Companion phone (Prover) advertises [SERVICE_UUID] and hosts a GATT server.
- * 2. Vault phone (Verifier) scans for [SERVICE_UUID], connects, and reads
- *    [DEVICE_ID_CHAR_UUID] to identify which paired device it is talking to.
- * 3. Verifier enables notifications on [RESPONSE_CHAR_UUID] and writes a fresh
- *    32-byte random nonce to [CHALLENGE_CHAR_UUID].
- * 4. Prover computes HMAC-SHA256(derivedRollingKey, challenge) and notifies
- *    [RESPONSE_CHAR_UUID] (also readable as a fallback).
- * 5. Verifier checks the 32-byte response in constant time via HandshakeProtocol.
+ * Wire format for [CHALLENGE_CHAR_UUID]:
+ * - Preferred framed format: `[pairingIdLen: 1 byte (1..64)][pairingId UTF-8][32-byte nonce]`
+ *   so a companion phone paired with multiple vaults selects the exact shared secret.
+ * - Legacy bare format: `[32-byte nonce]` (accepted only if unambiguous).
  */
 object BleProtocol {
     val SERVICE_UUID: UUID = UUID.fromString("d3ad0001-7b4e-4c9a-9f12-8b3d1e5f0001")
@@ -24,16 +20,60 @@ object BleProtocol {
 
     const val CHALLENGE_BYTES = 32
     const val RESPONSE_BYTES = 32
+    const val MAX_PAIRING_ID_BYTES = 64
+    /** 1 (len) + 64 (max pairingId) + 32 (nonce) + 3 (ATT header) = 100 bytes; request 128. */
+    const val PREFERRED_MTU = 128
+    const val MIN_REQUIRED_MTU = 100
     const val HANDSHAKE_TIMEOUT_MS = 10_000L
     const val SCAN_TIMEOUT_MS = 15_000L
     const val PROXIMITY_LEASE_MS = 30_000L
 
-    fun isValidChallenge(bytes: ByteArray?): Boolean = bytes != null && bytes.size == CHALLENGE_BYTES
+    data class ChallengeFrame(
+        val pairingId: String?,
+        val nonce: ByteArray,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is ChallengeFrame) return false
+            return pairingId == other.pairingId && nonce.contentEquals(other.nonce)
+        }
+
+        override fun hashCode(): Int = 31 * (pairingId?.hashCode() ?: 0) + nonce.contentHashCode()
+    }
+
+    fun isValidChallenge(bytes: ByteArray?): Boolean = decodeChallengeFrame(bytes) != null
 
     fun isValidResponse(bytes: ByteArray?): Boolean = bytes != null && bytes.size == RESPONSE_BYTES
+
+    fun encodeChallengeFrame(pairingId: String, nonce: ByteArray): ByteArray {
+        require(nonce.size == CHALLENGE_BYTES) { "Challenge nonce must be 32 bytes" }
+        val idBytes = pairingId.trim().toByteArray(Charsets.UTF_8)
+        require(idBytes.isNotEmpty() && idBytes.size <= MAX_PAIRING_ID_BYTES) {
+            "Pairing ID must be 1..$MAX_PAIRING_ID_BYTES UTF-8 bytes"
+        }
+        return byteArrayOf(idBytes.size.toByte()) + idBytes + nonce
+    }
+
+    fun decodeChallengeFrame(bytes: ByteArray?): ChallengeFrame? {
+        if (bytes == null) return null
+        if (bytes.size == CHALLENGE_BYTES) {
+            return ChallengeFrame(pairingId = null, nonce = bytes.copyOf())
+        }
+        if (bytes.size < 2 + CHALLENGE_BYTES) return null
+        val idLen = bytes[0].toInt() and 0xFF
+        if (idLen !in 1..MAX_PAIRING_ID_BYTES) return null
+        if (bytes.size != 1 + idLen + CHALLENGE_BYTES) return null
+        val id = bytes.copyOfRange(1, 1 + idLen).toString(Charsets.UTF_8).trim()
+        if (id.isEmpty()) return null
+        val nonce = bytes.copyOfRange(1 + idLen, bytes.size)
+        return ChallengeFrame(pairingId = id, nonce = nonce)
+    }
 
     fun encodeDeviceId(deviceId: String): ByteArray = deviceId.toByteArray(Charsets.UTF_8)
 
     fun decodeDeviceId(bytes: ByteArray?): String? =
-        bytes?.takeIf { it.isNotEmpty() && it.size <= 64 }?.toString(Charsets.UTF_8)?.trim()?.takeIf { it.isNotEmpty() }
+        bytes?.takeIf { it.isNotEmpty() && it.size <= MAX_PAIRING_ID_BYTES }
+            ?.toString(Charsets.UTF_8)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
 }

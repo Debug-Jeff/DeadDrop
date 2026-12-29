@@ -28,8 +28,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import io.github.debugjeff.deaddrop.data.PairedDeviceRepository
 import io.github.debugjeff.deaddrop.security.PinRepository
 import io.github.debugjeff.deaddrop.security.VaultKeyManager
+import io.github.debugjeff.deaddrop.security.VaultLockedException
 import io.github.debugjeff.deaddrop.security.VaultSessionState
 import io.github.debugjeff.deaddrop.ui.components.MAX_PIN_LENGTH
 import io.github.debugjeff.deaddrop.ui.components.MIN_PIN_LENGTH
@@ -48,15 +50,17 @@ fun SettingsScreen(
     session: VaultSessionState,
     pinRepository: PinRepository,
     keyManager: VaultKeyManager,
-    onWipeAll: suspend () -> Unit,
+    deviceRepository: PairedDeviceRepository,
+    onRequestVaultUnlock: () -> Unit,
+    onWipeAll: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val scope = rememberCoroutineScope()
-
     var showChangePin by remember { mutableStateOf(false) }
     var showPassphraseDialog by remember { mutableStateOf(false) }
     var showWipeConfirm by remember { mutableStateOf(false) }
     var statusNotice by remember { mutableStateOf<String?>(null) }
+
+    val needsVaultUnlockForPassphrase = session.isVaultInitialized && !session.vaultUnlocked
 
     LazyColumn(
         modifier = modifier
@@ -107,7 +111,13 @@ fun SettingsScreen(
             GlassCard(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { showPassphraseDialog = true },
+                    .clickable {
+                        if (needsVaultUnlockForPassphrase) {
+                            onRequestVaultUnlock()
+                        } else {
+                            showPassphraseDialog = true
+                        }
+                    },
             ) {
                 Column(
                     modifier = Modifier
@@ -120,10 +130,13 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Text(
-                        text = if (session.hasVaultPassphrase) {
-                            "Configured — lets you unlock proximity-tier notes if your paired device is unavailable."
-                        } else {
-                            "Recommended fallback so you never lose vault notes if a companion device is lost."
+                        text = when {
+                            needsVaultUnlockForPassphrase ->
+                                "Unlock your vault first so your existing vault key can be re-wrapped safely."
+                            session.hasVaultPassphrase ->
+                                "Configured — lets you unlock proximity-tier notes if your paired device is unavailable."
+                            else ->
+                                "Recommended fallback so you never lose vault notes if a companion device is lost."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -212,6 +225,7 @@ fun SettingsScreen(
     if (showPassphraseDialog) {
         VaultPassphraseDialog(
             keyManager = keyManager,
+            deviceRepository = deviceRepository,
             onSuccess = {
                 showPassphraseDialog = false
                 statusNotice = "Vault recovery passphrase saved."
@@ -235,7 +249,7 @@ fun SettingsScreen(
                 TextButton(
                     onClick = {
                         showWipeConfirm = false
-                        scope.launch { onWipeAll() }
+                        onWipeAll()
                     },
                 ) {
                     Text("Wipe everything", color = StatusError)
@@ -270,7 +284,13 @@ private fun ChangePinDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = currentPin,
-                    onValueChange = { if (it.all(Char::isDigit) && it.length <= MAX_PIN_LENGTH) currentPin = it; error = null },
+                    onValueChange = {
+                        // Restrict to ASCII 0-9 matching PinKeypad.
+                        if (it.all { ch -> ch in '0'..'9' } && it.length <= MAX_PIN_LENGTH) {
+                            currentPin = it
+                            error = null
+                        }
+                    },
                     label = { Text("Current PIN", color = TextSecondary) },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
@@ -283,7 +303,12 @@ private fun ChangePinDialog(
                 )
                 OutlinedTextField(
                     value = newPin,
-                    onValueChange = { if (it.all(Char::isDigit) && it.length <= MAX_PIN_LENGTH) newPin = it; error = null },
+                    onValueChange = {
+                        if (it.all { ch -> ch in '0'..'9' } && it.length <= MAX_PIN_LENGTH) {
+                            newPin = it
+                            error = null
+                        }
+                    },
                     label = { Text("New PIN (4–6 digits)", color = TextSecondary) },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
@@ -330,6 +355,7 @@ private fun ChangePinDialog(
 @Composable
 private fun VaultPassphraseDialog(
     keyManager: VaultKeyManager,
+    deviceRepository: PairedDeviceRepository,
     onSuccess: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -390,9 +416,16 @@ private fun VaultPassphraseDialog(
                     busy = true
                     scope.launch {
                         val chars = passphrase.toCharArray()
-                        keyManager.setVaultPassphrase(chars)
-                        chars.fill('\u0000')
-                        onSuccess()
+                        try {
+                            val hasDevices = deviceRepository.hasPairedDevices()
+                            keyManager.setVaultPassphrase(chars, hasExistingPairedDevices = hasDevices)
+                            onSuccess()
+                        } catch (e: VaultLockedException) {
+                            error = e.message
+                            busy = false
+                        } finally {
+                            chars.fill('\u0000')
+                        }
                     }
                 },
             ) {

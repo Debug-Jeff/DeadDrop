@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicReference
 
 sealed interface ProximityState {
     data object Idle : ProximityState
@@ -40,10 +41,9 @@ sealed interface ProximityState {
 /**
  * Verifier-side BLE proximity scanner and GATT handshake client.
  *
- * Scans exclusively for [BleProtocol.SERVICE_UUID], connects to a discovered
- * companion device, runs [HandshakeProtocol.generateChallenge] ->
- * [HandshakeProtocol.verify] over GATT, and unlocks the vault in memory only
- * if the constant-time HMAC check passes.
+ * Negotiates a sufficient ATT MTU (>= [BleProtocol.MIN_REQUIRED_MTU]) before
+ * sending framed challenge writes (`[pairingIdLen][pairingId][32B nonce]`) so
+ * every paired device can be verified without prepared-write fragmentation.
  */
 @SuppressLint("MissingPermission")
 class BleProximityVerifier(
@@ -140,9 +140,9 @@ class BleProximityVerifier(
         _state.value = ProximityState.Handshaking("Nearby device")
 
         val servicesReady = CompletableDeferred<BluetoothGatt>()
-        val deviceIdBytes = CompletableDeferred<ByteArray?>()
-        val responseBytes = CompletableDeferred<ByteArray?>()
+        val mtuResult = CompletableDeferred<Int>()
         val cccdReady = CompletableDeferred<Boolean>()
+        val pendingResponse = AtomicReference<CompletableDeferred<ByteArray?>?>(null)
 
         val callback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
@@ -151,10 +151,20 @@ class BleProximityVerifier(
                     return
                 }
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    gatt.discoverServices()
+                    if (!gatt.requestMtu(BleProtocol.PREFERRED_MTU)) {
+                        mtuResult.complete(23)
+                        gatt.discoverServices()
+                    }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     if (!servicesReady.isCompleted) servicesReady.completeExceptionally(IllegalStateException("Disconnected"))
                 }
+            }
+
+            override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                if (!mtuResult.isCompleted) {
+                    mtuResult.complete(if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23)
+                }
+                gatt.discoverServices()
             }
 
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
@@ -171,11 +181,10 @@ class BleProximityVerifier(
                 value: ByteArray,
                 status: Int,
             ) {
-                when (characteristic.uuid) {
-                    BleProtocol.DEVICE_ID_CHAR_UUID ->
-                        if (!deviceIdBytes.isCompleted) deviceIdBytes.complete(if (status == BluetoothGatt.GATT_SUCCESS) value else null)
-                    BleProtocol.RESPONSE_CHAR_UUID ->
-                        if (!responseBytes.isCompleted) responseBytes.complete(if (status == BluetoothGatt.GATT_SUCCESS) value else null)
+                if (characteristic.uuid == BleProtocol.RESPONSE_CHAR_UUID) {
+                    pendingResponse.get()?.takeIf { !it.isCompleted }?.complete(
+                        if (status == BluetoothGatt.GATT_SUCCESS) value else null,
+                    )
                 }
             }
 
@@ -188,8 +197,8 @@ class BleProximityVerifier(
                 characteristic: BluetoothGattCharacteristic,
                 value: ByteArray,
             ) {
-                if (characteristic.uuid == BleProtocol.RESPONSE_CHAR_UUID && !responseBytes.isCompleted) {
-                    responseBytes.complete(value)
+                if (characteristic.uuid == BleProtocol.RESPONSE_CHAR_UUID) {
+                    pendingResponse.get()?.takeIf { !it.isCompleted }?.complete(value)
                 }
             }
         }
@@ -205,13 +214,18 @@ class BleProximityVerifier(
             return
         }
 
+        val negotiatedMtu = if (mtuResult.isCompleted) mtuResult.await() else 23
+        if (negotiatedMtu < BleProtocol.MIN_REQUIRED_MTU) {
+            _state.value = ProximityState.Failed("BLE MTU negotiation too small ($negotiatedMtu bytes)")
+            return
+        }
+
         val service = connectedGatt.getService(BleProtocol.SERVICE_UUID)
         if (service == null) {
             _state.value = ProximityState.Failed("Peer does not expose DeadDrop handshake service")
             return
         }
 
-        val deviceIdChar = service.getCharacteristic(BleProtocol.DEVICE_ID_CHAR_UUID)
         val challengeChar = service.getCharacteristic(BleProtocol.CHALLENGE_CHAR_UUID)
         val responseChar = service.getCharacteristic(BleProtocol.RESPONSE_CHAR_UUID)
         if (challengeChar == null || responseChar == null) {
@@ -219,59 +233,45 @@ class BleProximityVerifier(
             return
         }
 
-        // Identify the peer if it advertises a matching device ID, otherwise try all paired secrets.
-        val peerId = if (deviceIdChar != null && connectedGatt.readCharacteristic(deviceIdChar)) {
-            BleProtocol.decodeDeviceId(withTimeoutOrNull(3_000L) { deviceIdBytes.await() })
-        } else {
-            null
-        }
-
-        val candidates = if (peerId != null) {
-            pairedSecrets.filter { it.id == peerId }.ifEmpty { pairedSecrets }
-        } else {
-            pairedSecrets
-        }
-        _state.value = ProximityState.Handshaking(candidates.first().name)
-
-        // Enable notifications on RESPONSE_CHAR_UUID.
         connectedGatt.setCharacteristicNotification(responseChar, true)
         responseChar.getDescriptor(BleProtocol.CCCD_UUID)?.let { cccd ->
             connectedGatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
             withTimeoutOrNull(2_000L) { cccdReady.await() }
         }
 
-        // Send fresh 32-byte challenge nonce.
-        val primaryProtocol = HandshakeProtocol(RollingKeyDerivation(candidates.first().rootSecret))
-        val challenge = primaryProtocol.generateChallenge()
-        connectedGatt.writeCharacteristic(
-            challengeChar,
-            challenge,
-            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
-        )
+        // Challenge each paired trust relationship using its pairingId frame until one verifies.
+        for (candidate in pairedSecrets) {
+            _state.value = ProximityState.Handshaking(candidate.name)
+            val protocol = HandshakeProtocol(RollingKeyDerivation(candidate.rootSecret))
+            val challenge = protocol.generateChallenge()
+            val frame = BleProtocol.encodeChallengeFrame(candidate.id, challenge)
 
-        // Await notification or fall back to direct read.
-        val response = withTimeoutOrNull(4_000L) { responseBytes.await() } ?: run {
-            if (connectedGatt.readCharacteristic(responseChar)) {
-                withTimeoutOrNull(3_000L) { responseBytes.await() }
-            } else {
-                null
+            val responseDeferred = CompletableDeferred<ByteArray?>()
+            pendingResponse.set(responseDeferred)
+
+            connectedGatt.writeCharacteristic(
+                challengeChar,
+                frame,
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+            )
+
+            val response = withTimeoutOrNull(3_000L) { responseDeferred.await() } ?: run {
+                if (connectedGatt.readCharacteristic(responseChar)) {
+                    withTimeoutOrNull(2_000L) { responseDeferred.await() }
+                } else {
+                    null
+                }
+            }
+
+            if (BleProtocol.isValidResponse(response) && protocol.verify(challenge, response!!)) {
+                if (deviceRepository.recordVerified(candidate)) {
+                    _state.value = ProximityState.Verified(candidate.name, System.currentTimeMillis())
+                    return
+                }
             }
         }
 
-        if (!BleProtocol.isValidResponse(response)) {
-            _state.value = ProximityState.Failed("No valid handshake response received")
-            return
-        }
-
-        val verifiedDevice = candidates.firstOrNull { candidate ->
-            HandshakeProtocol(RollingKeyDerivation(candidate.rootSecret)).verify(challenge, response!!)
-        }
-
-        if (verifiedDevice != null && deviceRepository.recordVerified(verifiedDevice)) {
-            _state.value = ProximityState.Verified(verifiedDevice.name, System.currentTimeMillis())
-        } else {
-            _state.value = ProximityState.Failed("Cryptographic handshake failed — untrusted device")
-        }
+        _state.value = ProximityState.Failed("Cryptographic handshake failed — untrusted device")
     }
 
     fun resetToIdle() {

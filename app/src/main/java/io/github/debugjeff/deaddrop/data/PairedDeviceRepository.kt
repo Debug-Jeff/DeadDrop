@@ -4,6 +4,7 @@ import io.github.debugjeff.deaddrop.crypto.NoteCipher
 import io.github.debugjeff.deaddrop.pairing.PairingPayload
 import io.github.debugjeff.deaddrop.security.KeystoreAesCipher
 import io.github.debugjeff.deaddrop.security.VaultKeyManager
+import io.github.debugjeff.deaddrop.security.VaultLockedException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -30,12 +31,18 @@ data class PairedDeviceSecret(
     }
 }
 
+sealed interface RevokeDeviceResult {
+    data object Revoked : RevokeDeviceResult
+    data object BlockedLastRecoveryMethod : RevokeDeviceResult
+}
+
 class PairedDeviceRepository(
     private val dao: PairedDeviceDao,
     private val keyManager: VaultKeyManager,
 ) {
     fun observeDevices(): Flow<List<PairedDeviceSummary>> =
         dao.observeAll().map { list ->
+            if (list.isNotEmpty()) keyManager.markVaultInitialized()
             list.map {
                 PairedDeviceSummary(
                     id = it.id,
@@ -50,13 +57,15 @@ class PairedDeviceRepository(
     suspend fun hasPairedDevices(): Boolean = withContext(Dispatchers.IO) { dao.getAll().isNotEmpty() }
 
     /**
-     * Persists a newly paired device (from QR scan or QR host confirmation),
-     * wrapping the vault master key under the device's derived wrap key so this
-     * device can unlock vault-tier notes after passing a BLE handshake.
+     * Persists a newly paired device, wrapping the existing (or first-time) vault
+     * master key under the device's derived wrap key. Throws [VaultLockedException]
+     * if the vault was already initialized and is currently locked.
      */
+    @Throws(VaultLockedException::class)
     suspend fun savePairedDevice(payload: PairingPayload): PairedDeviceSummary = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        val vaultKey = keyManager.getOrCreateVaultKeyForEnrollment()
+        val hasExisting = dao.getAll().isNotEmpty()
+        val vaultKey = keyManager.getOrCreateVaultKeyForEnrollment(hasExistingPairedDevices = hasExisting)
         val deviceWrapKey = NoteCipher.deriveDeviceWrapKey(payload.rootSecret, payload.deviceId)
         try {
             val wrappedVaultKey = NoteCipher.wrapKey(vaultKey, deviceWrapKey, aad = "device:${payload.deviceId}")
@@ -68,11 +77,9 @@ class PairedDeviceRepository(
                 encryptedRootSecret = encryptedRootSecret,
                 wrappedVaultKey = wrappedVaultKey,
                 pairedAt = now,
-                lastVerifiedAt = null,
+                lastVerifiedAt = now,
             )
             dao.upsert(entity)
-            keyManager.clearBootstrapCopyIfPresent()
-            // Unlock the vault immediately for this freshly verified in-person pairing session.
             keyManager.unlockVaultWithDevice(
                 deviceId = entity.id,
                 deviceName = entity.name,
@@ -132,8 +139,18 @@ class PairedDeviceRepository(
         return unlocked
     }
 
-    suspend fun removeDevice(deviceId: String) = withContext(Dispatchers.IO) {
+    /**
+     * Prevents removing the last remaining vault key wrapper unless a vault
+     * recovery passphrase or another paired device exists.
+     */
+    suspend fun removeDevice(deviceId: String): RevokeDeviceResult = withContext(Dispatchers.IO) {
+        val remainingCount = dao.getAll().count { it.id != deviceId }
+        val hasPassphrase = keyManager.sessionState.value.hasVaultPassphrase
+        if (remainingCount == 0 && !hasPassphrase) {
+            return@withContext RevokeDeviceResult.BlockedLastRecoveryMethod
+        }
         dao.deleteById(deviceId)
+        RevokeDeviceResult.Revoked
     }
 
     suspend fun wipeAllDevices() = withContext(Dispatchers.IO) {

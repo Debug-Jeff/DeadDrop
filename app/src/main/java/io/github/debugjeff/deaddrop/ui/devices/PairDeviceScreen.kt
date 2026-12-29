@@ -49,6 +49,8 @@ import io.github.debugjeff.deaddrop.pairing.PairingPayload
 import io.github.debugjeff.deaddrop.pairing.QrCodeGenerator
 import io.github.debugjeff.deaddrop.pairing.QrScannerView
 import io.github.debugjeff.deaddrop.security.VaultKeyManager
+import io.github.debugjeff.deaddrop.security.VaultLockedException
+import io.github.debugjeff.deaddrop.security.VaultSessionState
 import io.github.debugjeff.deaddrop.ui.theme.AccentBlue
 import io.github.debugjeff.deaddrop.ui.theme.AmbientBackground
 import io.github.debugjeff.deaddrop.ui.theme.BorderGlassTop
@@ -71,6 +73,8 @@ private enum class PairMode(val label: String) {
 fun PairDeviceScreen(
     deviceRepository: PairedDeviceRepository,
     keyManager: VaultKeyManager,
+    session: VaultSessionState,
+    onRequestVaultUnlock: () -> Unit,
     onDone: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -78,11 +82,10 @@ fun PairDeviceScreen(
 
     var mode by remember { mutableStateOf(PairMode.ShowQr) }
     var peerLabel by remember { mutableStateOf("Companion phone") }
+    // Generate a distinct pairing UUID for every trust relationship so pairing
+    // multiple companions never overwrites an existing paired_devices record.
     val hostedPayload = remember {
-        PairingPayload.createNew(
-            deviceName = keyManager.defaultLocalDeviceName(),
-            deviceId = keyManager.getOrCreateLocalDeviceId(),
-        )
+        PairingPayload.createNew(deviceName = keyManager.defaultLocalDeviceName())
     }
     val qrBitmap = remember(hostedPayload) {
         QrCodeGenerator.generateBitmap(hostedPayload.encode(), sizePx = 640).asImageBitmap()
@@ -98,7 +101,10 @@ fun PairDeviceScreen(
     var scannedPayload by remember { mutableStateOf<PairingPayload?>(null) }
     var manualUri by remember { mutableStateOf("") }
     var parseError by remember { mutableStateOf<String?>(null) }
+    var saveError by remember { mutableStateOf<String?>(null) }
     var isSaving by remember { mutableStateOf(false) }
+
+    val needsExistingVaultUnlock = session.isVaultInitialized && !session.vaultUnlocked
 
     AmbientBackground(glowAlignment = Alignment.BottomStart) {
         Column(
@@ -126,6 +132,36 @@ fun PairDeviceScreen(
                     )
                 }
                 Text("Pair trusted device", style = MaterialTheme.typography.headlineMedium)
+            }
+
+            if (needsExistingVaultUnlock) {
+                GlassCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "Unlock your existing vault first",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = StatusError,
+                        )
+                        Text(
+                            text = "To preserve access to existing vault notes, unlock your vault with an already-paired device or your recovery passphrase before enrolling another device.",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        PrimaryButton(
+                            text = "Unlock vault",
+                            onClick = onRequestVaultUnlock,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+
+            if (saveError != null) {
+                Text(saveError!!, style = MaterialTheme.typography.bodyMedium, color = StatusError)
             }
 
             // Mode switcher
@@ -207,16 +243,22 @@ fun PairDeviceScreen(
 
                             PrimaryButton(
                                 text = if (isSaving) "Saving..." else "I scanned it — save trust",
-                                enabled = !isSaving,
+                                enabled = !isSaving && !needsExistingVaultUnlock,
                                 onClick = {
                                     isSaving = true
+                                    saveError = null
                                     scope.launch {
-                                        deviceRepository.savePairedDevice(
-                                            hostedPayload.copy(
-                                                deviceName = peerLabel.trim().ifBlank { "Companion phone" },
-                                            ),
-                                        )
-                                        onDone()
+                                        try {
+                                            deviceRepository.savePairedDevice(
+                                                hostedPayload.copy(
+                                                    deviceName = peerLabel.trim().ifBlank { "Companion phone" },
+                                                ),
+                                            )
+                                            onDone()
+                                        } catch (e: VaultLockedException) {
+                                            saveError = e.message
+                                            isSaving = false
+                                        }
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
@@ -251,12 +293,18 @@ fun PairDeviceScreen(
                                 )
                                 PrimaryButton(
                                     text = if (isSaving) "Saving..." else "Trust this device",
-                                    enabled = !isSaving,
+                                    enabled = !isSaving && !needsExistingVaultUnlock,
                                     onClick = {
                                         isSaving = true
+                                        saveError = null
                                         scope.launch {
-                                            deviceRepository.savePairedDevice(scanned)
-                                            onDone()
+                                            try {
+                                                deviceRepository.savePairedDevice(scanned)
+                                                onDone()
+                                            } catch (e: VaultLockedException) {
+                                                saveError = e.message
+                                                isSaving = false
+                                            }
                                         }
                                     },
                                     modifier = Modifier.fillMaxWidth(),

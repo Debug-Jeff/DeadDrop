@@ -19,7 +19,6 @@ import android.os.ParcelUuid
 import io.github.debugjeff.deaddrop.crypto.HandshakeProtocol
 import io.github.debugjeff.deaddrop.crypto.RollingKeyDerivation
 import io.github.debugjeff.deaddrop.data.PairedDeviceRepository
-import io.github.debugjeff.deaddrop.security.VaultKeyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,16 +37,14 @@ sealed interface BeaconStatus {
 /**
  * Companion (Prover) mode BLE GATT server + advertiser.
  *
- * When enabled on your secondary trusted phone, this advertises DeadDrop's
- * service UUID and answers incoming 32-byte cryptographic challenge writes
- * with HMAC-SHA256(rollingKey, challenge). The root secret never leaves the
- * device.
+ * Accepts framed challenge writes (`[pairingIdLen][pairingId][32B nonce]`),
+ * selects the exact stored pairing secret for `pairingId`, computes
+ * `HMAC-SHA256(rollingKey, nonce)`, and notifies the verifier.
  */
 @SuppressLint("MissingPermission")
 class BleBeaconServer(
     private val context: Context,
     private val deviceRepository: PairedDeviceRepository,
-    private val keyManager: VaultKeyManager,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val bluetoothManager = context.getSystemService(BluetoothManager::class.java)
@@ -85,7 +82,6 @@ class BleBeaconServer(
             characteristic: BluetoothGattCharacteristic,
         ) {
             val bytes = when (characteristic.uuid) {
-                BleProtocol.DEVICE_ID_CHAR_UUID -> BleProtocol.encodeDeviceId(keyManager.getOrCreateLocalDeviceId())
                 BleProtocol.RESPONSE_CHAR_UUID -> lastResponse
                 else -> {
                     gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_READ_NOT_PERMITTED, 0, null)
@@ -119,23 +115,35 @@ class BleBeaconServer(
             offset: Int,
             value: ByteArray?,
         ) {
-            if (characteristic.uuid != BleProtocol.CHALLENGE_CHAR_UUID || !BleProtocol.isValidChallenge(value)) {
+            val frame = if (characteristic.uuid == BleProtocol.CHALLENGE_CHAR_UUID) {
+                BleProtocol.decodeChallengeFrame(value)
+            } else {
+                null
+            }
+            if (frame == null) {
                 if (responseNeeded) {
                     gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH, 0, null)
                 }
                 return
             }
 
-            val challenge = value!!.copyOf()
             if (responseNeeded) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
             }
 
             scope.launch {
-                val secrets = deviceRepository.loadAllSecrets()
+                val targetSecret = if (frame.pairingId != null) {
+                    deviceRepository.loadSecretById(frame.pairingId)
+                } else {
+                    val all = deviceRepository.loadAllSecrets()
+                    val single = if (all.size == 1) all.first() else null
+                    all.filter { it !== single }.forEach { it.wipe() }
+                    single
+                }
+                if (targetSecret == null) return@launch
+
                 try {
-                    val primary = secrets.firstOrNull() ?: return@launch
-                    val response = HandshakeProtocol(RollingKeyDerivation(primary.rootSecret)).respond(challenge)
+                    val response = HandshakeProtocol(RollingKeyDerivation(targetSecret.rootSecret)).respond(frame.nonce)
                     lastResponse = response
                     responseCharacteristic?.let { respChar ->
                         gattServer?.notifyCharacteristicChanged(device, respChar, false, response)
@@ -143,7 +151,7 @@ class BleBeaconServer(
                     responseCount += 1
                     _status.value = BeaconStatus.Responded(responseCount, System.currentTimeMillis())
                 } finally {
-                    secrets.forEach { it.wipe() }
+                    targetSecret.wipe()
                 }
             }
         }
@@ -175,11 +183,6 @@ class BleBeaconServer(
 
         val service = BluetoothGattService(BleProtocol.SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
 
-        val deviceIdChar = BluetoothGattCharacteristic(
-            BleProtocol.DEVICE_ID_CHAR_UUID,
-            BluetoothGattCharacteristic.PROPERTY_READ,
-            BluetoothGattCharacteristic.PERMISSION_READ,
-        )
         val challengeChar = BluetoothGattCharacteristic(
             BleProtocol.CHALLENGE_CHAR_UUID,
             BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
@@ -198,7 +201,6 @@ class BleBeaconServer(
             )
         }
 
-        service.addCharacteristic(deviceIdChar)
         service.addCharacteristic(challengeChar)
         service.addCharacteristic(respChar)
 

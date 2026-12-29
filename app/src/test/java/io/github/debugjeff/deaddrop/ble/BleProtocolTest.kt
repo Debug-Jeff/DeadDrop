@@ -4,8 +4,10 @@ import io.github.debugjeff.deaddrop.crypto.HandshakeProtocol
 import io.github.debugjeff.deaddrop.crypto.NoteCipher
 import io.github.debugjeff.deaddrop.crypto.RollingKeyDerivation
 import io.github.debugjeff.deaddrop.pairing.PairingPayload
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -24,6 +26,23 @@ class BleProtocolTest {
     }
 
     @Test
+    fun `challenge frame roundtrips pairingId and 32-byte nonce and rejects malformed frames`() {
+        val nonce = ByteArray(32) { it.toByte() }
+        val encoded = BleProtocol.encodeChallengeFrame("pair-uuid-42", nonce)
+        val decoded = BleProtocol.decodeChallengeFrame(encoded)
+
+        assertNotNull(decoded)
+        assertEquals("pair-uuid-42", decoded!!.pairingId)
+        assertArrayEquals(nonce, decoded.nonce)
+
+        // Truncated frame must be rejected.
+        assertNull(BleProtocol.decodeChallengeFrame(encoded.copyOf(encoded.size - 1)))
+        // Declared length mismatch must be rejected.
+        val badLen = encoded.copyOf().also { it[0] = 99.toByte() }
+        assertNull(BleProtocol.decodeChallengeFrame(badLen))
+    }
+
+    @Test
     fun `device ID roundtrips and rejects invalid sizes`() {
         val encoded = BleProtocol.encodeDeviceId("device-uuid-001")
         assertEquals("device-uuid-001", BleProtocol.decodeDeviceId(encoded))
@@ -32,32 +51,37 @@ class BleProtocolTest {
     }
 
     @Test
-    fun `end-to-end QR pairing, BLE challenge-response, and vault note decryption`() {
-        // 1. Device A creates a QR pairing payload; Device B scans and decodes it.
-        val payload = PairingPayload.createNew(deviceName = "Pixel Backup")
-        val scanned = PairingPayload.decode(payload.encode())!!
+    fun `end-to-end multi-pairing BLE challenge routing and vault note decryption`() {
+        // Companion phone B is paired with both vault A and vault C using distinct pairing IDs.
+        val pairingA = PairingPayload.createNew(deviceName = "Vault A")
+        val pairingC = PairingPayload.createNew(deviceName = "Vault C")
+        val companionSecrets = mapOf(
+            pairingA.deviceId to PairingPayload.decode(pairingA.encode())!!.rootSecret,
+            pairingC.deviceId to PairingPayload.decode(pairingC.encode())!!.rootSecret,
+        )
 
-        // 2. Device A creates a vault master key, encrypts a vault note, and wraps the key for Device B.
+        // Vault A encrypts a note and wraps its vault key under pairingA.
         val vaultKey = NoteCipher.generateKey()
         val encryptedTitle = NoteCipher.encryptText("Seed phrase", vaultKey, aad = "deaddrop-note-title")
-        val wrapKey = NoteCipher.deriveDeviceWrapKey(payload.rootSecret, payload.deviceId)
-        val wrappedVaultKey = NoteCipher.wrapKey(vaultKey, wrapKey, aad = "device:${payload.deviceId}")
+        val wrapKey = NoteCipher.deriveDeviceWrapKey(pairingA.rootSecret, pairingA.deviceId)
+        val wrappedVaultKey = NoteCipher.wrapKey(vaultKey, wrapKey, aad = "device:${pairingA.deviceId}")
 
-        // 3. Over BLE, Verifier (Device A) challenges Prover (Device B).
-        val verifier = HandshakeProtocol(RollingKeyDerivation(payload.rootSecret))
-        val prover = HandshakeProtocol(RollingKeyDerivation(scanned.rootSecret))
-        val challenge = verifier.generateChallenge()
-        assertTrue(BleProtocol.isValidChallenge(challenge))
+        // Vault A sends a framed challenge carrying pairingA.deviceId so B picks A's secret (not C's).
+        val verifierA = HandshakeProtocol(RollingKeyDerivation(pairingA.rootSecret))
+        val challenge = verifierA.generateChallenge()
+        val wireFrame = BleProtocol.encodeChallengeFrame(pairingA.deviceId, challenge)
+        val decodedFrame = BleProtocol.decodeChallengeFrame(wireFrame)!!
 
-        val response = prover.respond(challenge)
+        val selectedSecret = companionSecrets[decodedFrame.pairingId]!!
+        val response = HandshakeProtocol(RollingKeyDerivation(selectedSecret)).respond(decodedFrame.nonce)
         assertTrue(BleProtocol.isValidResponse(response))
-        assertTrue(verifier.verify(challenge, response))
+        assertTrue(verifierA.verify(challenge, response))
 
-        // 4. After verification passes, Device A unwraps the vault key and decrypts the note in memory.
+        // After verification passes, Vault A unwraps the vault key and decrypts the note.
         val recoveredVaultKey = NoteCipher.unwrapKey(
             wrappedVaultKey,
-            NoteCipher.deriveDeviceWrapKey(payload.rootSecret, payload.deviceId),
-            aad = "device:${payload.deviceId}",
+            NoteCipher.deriveDeviceWrapKey(pairingA.rootSecret, pairingA.deviceId),
+            aad = "device:${pairingA.deviceId}",
         )
         val decryptedTitle = NoteCipher.decryptText(
             encryptedTitle.ciphertext,

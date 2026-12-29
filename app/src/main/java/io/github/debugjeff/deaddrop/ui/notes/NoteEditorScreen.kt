@@ -39,8 +39,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.unit.dp
+import io.github.debugjeff.deaddrop.DeadDropContainer
+import io.github.debugjeff.deaddrop.InMemoryNoteDraft
 import io.github.debugjeff.deaddrop.data.NoteListItem
-import io.github.debugjeff.deaddrop.data.NoteRepository
 import io.github.debugjeff.deaddrop.security.VaultSessionState
 import io.github.debugjeff.deaddrop.ui.theme.AccentBlue
 import io.github.debugjeff.deaddrop.ui.theme.AmbientBackground
@@ -53,39 +54,75 @@ import io.github.debugjeff.deaddrop.ui.theme.TextPrimary
 import io.github.debugjeff.deaddrop.ui.theme.TextSecondary
 import kotlinx.coroutines.launch
 
+private enum class EditorLoadState { Loading, Ready, Locked, NotFound }
+
 @Composable
 fun NoteEditorScreen(
     noteId: Long?,
-    noteRepository: NoteRepository,
+    container: DeadDropContainer,
     session: VaultSessionState,
     onRequestVaultUnlock: () -> Unit,
     onDone: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val matchingDraft = remember(noteId) {
+        container.activeEditorDraft?.takeIf { it.noteId == noteId }
+    }
 
-    var title by remember { mutableStateOf("") }
-    var content by remember { mutableStateOf("") }
-    var requiresProximity by remember { mutableStateOf(false) }
+    var loadState by remember(noteId) {
+        mutableStateOf(
+            when {
+                matchingDraft != null -> EditorLoadState.Ready
+                noteId == null -> EditorLoadState.Ready
+                else -> EditorLoadState.Loading
+            },
+        )
+    }
+    var title by remember(noteId) { mutableStateOf(matchingDraft?.title.orEmpty()) }
+    var content by remember(noteId) { mutableStateOf(matchingDraft?.content.orEmpty()) }
+    var requiresProximity by remember(noteId) { mutableStateOf(matchingDraft?.requiresProximity ?: false) }
     var isSaving by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(noteId) {
-        if (noteId != null) {
-            when (val loaded = noteRepository.getNote(noteId)) {
-                is NoteListItem.Unlocked -> {
-                    title = loaded.title
-                    content = loaded.content
-                    requiresProximity = loaded.requiresProximity
-                }
-                is NoteListItem.VaultLocked -> {
-                    errorMessage = "Unlock the vault first to edit this note."
-                    requiresProximity = true
-                }
-                null -> Unit
+    fun syncDraft(nextTitle: String = title, nextContent: String = content, nextVault: Boolean = requiresProximity) {
+        if (loadState == EditorLoadState.Ready) {
+            container.activeEditorDraft = InMemoryNoteDraft(
+                noteId = noteId,
+                title = nextTitle,
+                content = nextContent,
+                requiresProximity = nextVault,
+            )
+        }
+    }
+
+    // Load existing note if no RAM draft exists; re-attempt if vault unlocks after a Locked state.
+    LaunchedEffect(noteId, session.vaultUnlocked) {
+        if (noteId == null) return@LaunchedEffect
+        if (loadState == EditorLoadState.Ready) return@LaunchedEffect
+
+        loadState = EditorLoadState.Loading
+        when (val loaded = container.noteRepository.getNote(noteId)) {
+            is NoteListItem.Unlocked -> {
+                title = loaded.title
+                content = loaded.content
+                requiresProximity = loaded.requiresProximity
+                errorMessage = null
+                loadState = EditorLoadState.Ready
+            }
+            is NoteListItem.VaultLocked -> {
+                requiresProximity = true
+                errorMessage = "Unlock the vault first to view or edit this note."
+                loadState = EditorLoadState.Locked
+            }
+            null -> {
+                errorMessage = "This note could not be found."
+                loadState = EditorLoadState.NotFound
             }
         }
     }
+
+    val editable = loadState == EditorLoadState.Ready && !isSaving
 
     AmbientBackground(glowAlignment = Alignment.TopEnd) {
         Column(
@@ -103,7 +140,10 @@ fun NoteEditorScreen(
             ) {
                 GlassCard(
                     shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.clickable(onClick = onDone),
+                    modifier = Modifier.clickable {
+                        container.clearEditorDraft()
+                        onDone()
+                    },
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -122,12 +162,13 @@ fun NoteEditorScreen(
                         modifier = Modifier
                             .clip(RoundedCornerShape(14.dp))
                             .background(if (requiresProximity) AccentBlue.copy(alpha = 0.22f) else SurfaceCard)
-                            .clickable {
+                            .clickable(enabled = editable) {
                                 if (!requiresProximity && !session.vaultUnlocked) {
                                     onRequestVaultUnlock()
                                 } else {
                                     requiresProximity = !requiresProximity
                                     errorMessage = null
+                                    syncDraft(nextVault = requiresProximity)
                                 }
                             }
                             .padding(horizontal = 12.dp, vertical = 9.dp),
@@ -187,41 +228,64 @@ fun NoteEditorScreen(
                         .fillMaxSize()
                         .padding(20.dp),
                 ) {
-                    Box(modifier = Modifier.fillMaxWidth()) {
-                        if (title.isEmpty()) {
-                            Text(
-                                text = "Title",
-                                style = MaterialTheme.typography.headlineMedium,
-                                color = TextSecondary.copy(alpha = 0.5f),
-                            )
-                        }
-                        BasicTextField(
-                            value = title,
-                            onValueChange = { title = it },
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.headlineMedium.copy(color = TextPrimary),
-                            cursorBrush = SolidColor(AccentBlue),
+                    if (loadState == EditorLoadState.Loading) {
+                        Text("Decrypting note...", style = MaterialTheme.typography.bodyMedium)
+                    } else if (loadState == EditorLoadState.Locked) {
+                        Text(
+                            text = "This vault-tier note is locked. Unlock your vault to edit it.",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        PrimaryButton(
+                            text = "Unlock vault",
+                            onClick = onRequestVaultUnlock,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        if (content.isEmpty()) {
-                            Text(
-                                text = "Write encrypted note...",
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = TextSecondary.copy(alpha = 0.5f),
+                    } else {
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            if (title.isEmpty()) {
+                                Text(
+                                    text = "Title",
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    color = TextSecondary.copy(alpha = 0.5f),
+                                )
+                            }
+                            BasicTextField(
+                                value = title,
+                                onValueChange = {
+                                    title = it
+                                    syncDraft(nextTitle = it)
+                                },
+                                enabled = editable,
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.headlineMedium.copy(color = TextPrimary),
+                                cursorBrush = SolidColor(AccentBlue),
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
-                        BasicTextField(
-                            value = content,
-                            onValueChange = { content = it },
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = TextPrimary),
-                            cursorBrush = SolidColor(AccentBlue),
-                            modifier = Modifier.fillMaxSize(),
-                        )
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            if (content.isEmpty()) {
+                                Text(
+                                    text = "Write encrypted note...",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = TextSecondary.copy(alpha = 0.5f),
+                                )
+                            }
+                            BasicTextField(
+                                value = content,
+                                onValueChange = {
+                                    content = it
+                                    syncDraft(nextContent = it)
+                                },
+                                enabled = editable,
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = TextPrimary),
+                                cursorBrush = SolidColor(AccentBlue),
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     }
                 }
             }
@@ -230,7 +294,7 @@ fun NoteEditorScreen(
 
             PrimaryButton(
                 text = if (isSaving) "Encrypting..." else "Save note",
-                enabled = !isSaving && (title.isNotBlank() || content.isNotBlank()),
+                enabled = editable && (title.isNotBlank() || content.isNotBlank()),
                 onClick = {
                     if (requiresProximity && !session.vaultUnlocked) {
                         onRequestVaultUnlock()
@@ -238,7 +302,7 @@ fun NoteEditorScreen(
                     }
                     isSaving = true
                     scope.launch {
-                        val savedId = noteRepository.saveNote(
+                        val savedId = container.noteRepository.saveNote(
                             id = noteId,
                             title = title,
                             content = content,
@@ -246,6 +310,7 @@ fun NoteEditorScreen(
                         )
                         isSaving = false
                         if (savedId != null) {
+                            container.clearEditorDraft()
                             onDone()
                         } else {
                             errorMessage = "Could not encrypt note — unlock vault and try again."
@@ -273,7 +338,8 @@ fun NoteEditorScreen(
                     onClick = {
                         confirmDelete = false
                         scope.launch {
-                            noteRepository.deleteNote(noteId)
+                            container.noteRepository.deleteNote(noteId)
+                            container.clearEditorDraft()
                             onDone()
                         }
                     },

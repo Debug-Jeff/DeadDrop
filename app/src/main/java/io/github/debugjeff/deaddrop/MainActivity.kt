@@ -16,7 +16,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -101,13 +100,19 @@ private fun DeadDropApp(container: DeadDropContainer) {
 
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.Notes) }
     var showVaultUnlockDialog by remember { mutableStateOf(false) }
+    var isWiping by remember { mutableStateOf(false) }
 
-    fun goToMainClearingBackStack() {
+    fun goAfterAuth() {
         scope.launch {
             container.vaultKeyManager.unlockAppSession()
             navController.navigate(Routes.Main) {
                 popUpTo(navController.graph.findStartDestination().id) { inclusive = true }
                 launchSingleTop = true
+            }
+            // If an in-memory editor draft survived background auto-lock, restore it immediately.
+            container.activeEditorDraft?.let { draft ->
+                val target = draft.noteId?.let { Routes.editNote(it) } ?: Routes.NoteEditorNew
+                navController.navigate(target)
             }
         }
     }
@@ -122,7 +127,8 @@ private fun DeadDropApp(container: DeadDropContainer) {
     }
 
     // If background auto-lock cleared the session while on an authenticated route, return to Auth.
-    LaunchedEffect(session.appUnlocked) {
+    LaunchedEffect(session.appUnlocked, isWiping) {
+        if (isWiping) return@LaunchedEffect
         val currentRoute = navController.currentBackStackEntry?.destination?.route
         val onProtectedRoute = currentRoute != null &&
             currentRoute != Routes.Splash &&
@@ -152,10 +158,10 @@ private fun DeadDropApp(container: DeadDropContainer) {
             WelcomeScreen(onContinue = { navController.navigate(Routes.OnboardingPinSetup) })
         }
         composable(Routes.OnboardingPinSetup) {
-            PinSetupScreen(onComplete = { goToMainClearingBackStack() })
+            PinSetupScreen(onComplete = { goAfterAuth() })
         }
         composable(Routes.Auth) {
-            AuthScreen(onAuthenticated = { goToMainClearingBackStack() })
+            AuthScreen(onAuthenticated = { goAfterAuth() })
         }
         composable(Routes.Main) {
             val glowAlignment = when (selectedTab) {
@@ -170,7 +176,10 @@ private fun DeadDropApp(container: DeadDropContainer) {
                             notes = notes,
                             session = session,
                             onOpenNote = { id -> navController.navigate(Routes.editNote(id)) },
-                            onNewNote = { navController.navigate(Routes.NoteEditorNew) },
+                            onNewNote = {
+                                container.clearEditorDraft()
+                                navController.navigate(Routes.NoteEditorNew)
+                            },
                             onRequestVaultUnlock = { showVaultUnlockDialog = true },
                             onLockVault = {
                                 container.proximityVerifier.resetToIdle()
@@ -191,12 +200,23 @@ private fun DeadDropApp(container: DeadDropContainer) {
                             session = session,
                             pinRepository = container.pinRepository,
                             keyManager = container.vaultKeyManager,
+                            deviceRepository = container.pairedDeviceRepository,
+                            onRequestVaultUnlock = { showVaultUnlockDialog = true },
                             onWipeAll = {
-                                container.wipeAllData()
-                                selectedTab = MainTab.Notes
-                                navController.navigate(Routes.OnboardingWelcome) {
-                                    popUpTo(navController.graph.findStartDestination().id) { inclusive = true }
-                                    launchSingleTop = true
+                                if (!isWiping) {
+                                    isWiping = true
+                                    scope.launch {
+                                        try {
+                                            container.wipeAllData()
+                                            selectedTab = MainTab.Notes
+                                            navController.navigate(Routes.OnboardingWelcome) {
+                                                popUpTo(navController.graph.findStartDestination().id) { inclusive = true }
+                                                launchSingleTop = true
+                                            }
+                                        } finally {
+                                            isWiping = false
+                                        }
+                                    }
                                 }
                             },
                         )
@@ -206,7 +226,10 @@ private fun DeadDropApp(container: DeadDropContainer) {
                         selectedTab = selectedTab,
                         onSelectTab = { selectedTab = it },
                         onNewNote = if (selectedTab == MainTab.Notes) {
-                            { navController.navigate(Routes.NoteEditorNew) }
+                            {
+                                container.clearEditorDraft()
+                                navController.navigate(Routes.NoteEditorNew)
+                            }
                         } else {
                             null
                         },
@@ -218,7 +241,7 @@ private fun DeadDropApp(container: DeadDropContainer) {
         composable(Routes.NoteEditorNew) {
             NoteEditorScreen(
                 noteId = null,
-                noteRepository = container.noteRepository,
+                container = container,
                 session = session,
                 onRequestVaultUnlock = { showVaultUnlockDialog = true },
                 onDone = { navController.popBackStack() },
@@ -231,7 +254,7 @@ private fun DeadDropApp(container: DeadDropContainer) {
             val noteId = entry.arguments?.getLong("noteId")
             NoteEditorScreen(
                 noteId = noteId,
-                noteRepository = container.noteRepository,
+                container = container,
                 session = session,
                 onRequestVaultUnlock = { showVaultUnlockDialog = true },
                 onDone = { navController.popBackStack() },
@@ -241,6 +264,8 @@ private fun DeadDropApp(container: DeadDropContainer) {
             PairDeviceScreen(
                 deviceRepository = container.pairedDeviceRepository,
                 keyManager = container.vaultKeyManager,
+                session = session,
+                onRequestVaultUnlock = { showVaultUnlockDialog = true },
                 onDone = { navController.popBackStack() },
             )
         }

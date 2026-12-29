@@ -8,11 +8,24 @@ import io.github.debugjeff.deaddrop.data.NoteRepository
 import io.github.debugjeff.deaddrop.data.PairedDeviceRepository
 import io.github.debugjeff.deaddrop.security.PinRepository
 import io.github.debugjeff.deaddrop.security.VaultKeyManager
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+
+/**
+ * In-memory draft retained only inside process RAM across rotation or lock/auth
+ * transitions — never written to Android SavedInstanceState bundles.
+ */
+data class InMemoryNoteDraft(
+    val noteId: Long?,
+    val title: String,
+    val content: String,
+    val requiresProximity: Boolean,
+)
 
 /**
  * Lightweight process-wide container keeping single instances of the database,
- * in-memory key manager, repositories, and BLE controllers across navigation
- * destinations and configuration changes.
+ * in-memory key manager, repositories, transient drafts, and BLE controllers
+ * across navigation destinations and configuration changes.
  */
 class DeadDropContainer private constructor(context: Context) {
     private val appContext = context.applicationContext
@@ -26,15 +39,27 @@ class DeadDropContainer private constructor(context: Context) {
     val proximityVerifier: BleProximityVerifier =
         BleProximityVerifier(appContext, pairedDeviceRepository)
     val beaconServer: BleBeaconServer =
-        BleBeaconServer(appContext, pairedDeviceRepository, vaultKeyManager)
+        BleBeaconServer(appContext, pairedDeviceRepository)
 
-    suspend fun wipeAllData() {
+    @Volatile var activeEditorDraft: InMemoryNoteDraft? = null
+
+    fun clearEditorDraft() {
+        activeEditorDraft = null
+    }
+
+    /**
+     * Runs every wipe step inside [NonCancellable] and clears PIN/data BEFORE
+     * clearing vault unlock state so leaving Settings or auth navigation can
+     * never interrupt the reset halfway.
+     */
+    suspend fun wipeAllData() = withContext(NonCancellable) {
         beaconServer.stop()
         proximityVerifier.resetToIdle()
+        clearEditorDraft()
         noteRepository.wipeAllNotes()
         pairedDeviceRepository.wipeAllDevices()
-        vaultKeyManager.wipeAll()
         pinRepository.clearAll()
+        vaultKeyManager.wipeAll()
     }
 
     companion object {

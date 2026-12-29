@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
-import java.util.UUID
 
 sealed interface VaultUnlockMethod {
     data class Proximity(val deviceId: String, val deviceName: String, val verifiedAt: Long) : VaultUnlockMethod
@@ -21,42 +20,42 @@ data class VaultSessionState(
     val appUnlocked: Boolean = false,
     val vaultUnlocked: Boolean = false,
     val unlockMethod: VaultUnlockMethod? = null,
+    val isVaultInitialized: Boolean = false,
     val hasVaultPassphrase: Boolean = false,
     val autoLockOnBackground: Boolean = true,
+)
+
+/** Thrown when attempting to add or rotate a vault wrapper while an existing vault is locked. */
+class VaultLockedException : IllegalStateException(
+    "Unlock your existing vault first before adding a device or changing your recovery passphrase.",
 )
 
 /**
  * Holds active symmetric note keys strictly in memory and zeroes them on lock.
  *
- * Two key tiers mirror [io.github.debugjeff.deaddrop.data.NoteEntity]:
- * - **Standard key**: unlocked once the app-open gate (biometric or PIN) passes.
- * - **Vault key**: unlocked only after a cryptographic BLE handshake with a
- *   paired trusted device (or the optional fallback vault passphrase).
- *
- * On disk, the vault key is never stored in plaintext: it is wrapped under each
- * paired device's derived key (`PairedDeviceEntity.wrappedVaultKey`) and, when
- * configured, wrapped under a PBKDF2-derived passphrase key.
+ * Security invariants:
+ * - Existing vault keys are never silently replaced: adding a second device or
+ *   rotating the recovery passphrase requires the existing vault key to be
+ *   unlocked in memory first.
+ * - A monotonic [sessionGeneration] counter prevents an in-flight PBKDF2 or BLE
+ *   unlock from restoring keys after `lockVault()` or `lockAll()` has run.
  */
 class VaultKeyManager(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     @Volatile private var standardKey: ByteArray? = null
     @Volatile private var vaultKey: ByteArray? = null
+    private var sessionGeneration: Long = 0L
 
     private val _sessionState = MutableStateFlow(
         VaultSessionState(
+            isVaultInitialized = prefs.getBoolean(KEY_VAULT_INITIALIZED, false) ||
+                prefs.contains(KEY_VAULT_WRAP_PASSPHRASE),
             hasVaultPassphrase = prefs.contains(KEY_VAULT_WRAP_PASSPHRASE),
             autoLockOnBackground = prefs.getBoolean(KEY_AUTO_LOCK_BG, true),
         ),
     )
     val sessionState: StateFlow<VaultSessionState> = _sessionState.asStateFlow()
-
-    fun getOrCreateLocalDeviceId(): String {
-        prefs.getString(KEY_LOCAL_DEVICE_ID, null)?.let { return it }
-        val id = UUID.randomUUID().toString()
-        prefs.edit().putString(KEY_LOCAL_DEVICE_ID, id).apply()
-        return id
-    }
 
     fun defaultLocalDeviceName(): String {
         val model = Build.MODEL?.trim().orEmpty()
@@ -69,17 +68,32 @@ class VaultKeyManager(context: Context) {
         }.take(40)
     }
 
+    /** Marks the vault as initialized (e.g. if paired devices already exist in Room). */
+    fun markVaultInitialized() {
+        if (!prefs.getBoolean(KEY_VAULT_INITIALIZED, false)) {
+            prefs.edit().putBoolean(KEY_VAULT_INITIALIZED, true).apply()
+        }
+        synchronized(this) {
+            if (!_sessionState.value.isVaultInitialized) {
+                _sessionState.value = _sessionState.value.copy(isVaultInitialized = true)
+            }
+        }
+    }
+
     suspend fun unlockAppSession() = withContext(Dispatchers.IO) {
         val key = loadOrCreateStandardKey()
         synchronized(this@VaultKeyManager) {
             NoteCipher.wipe(standardKey)
             standardKey = key
+            sessionGeneration++
+            _sessionState.value = _sessionState.value.copy(
+                appUnlocked = true,
+                isVaultInitialized = prefs.getBoolean(KEY_VAULT_INITIALIZED, false) ||
+                    prefs.contains(KEY_VAULT_WRAP_PASSPHRASE),
+                hasVaultPassphrase = prefs.contains(KEY_VAULT_WRAP_PASSPHRASE),
+                autoLockOnBackground = prefs.getBoolean(KEY_AUTO_LOCK_BG, true),
+            )
         }
-        _sessionState.value = _sessionState.value.copy(
-            appUnlocked = true,
-            hasVaultPassphrase = prefs.contains(KEY_VAULT_WRAP_PASSPHRASE),
-            autoLockOnBackground = prefs.getBoolean(KEY_AUTO_LOCK_BG, true),
-        )
     }
 
     fun requireStandardKey(): ByteArray? = synchronized(this) { standardKey?.copyOf() }
@@ -87,38 +101,33 @@ class VaultKeyManager(context: Context) {
     fun requireVaultKey(): ByteArray? = synchronized(this) { vaultKey?.copyOf() }
 
     /**
-     * Ensures a vault master key exists in memory (creating one on first use)
-     * and returns a copy for wrapping under a newly paired device or passphrase.
+     * Returns a copy of the vault master key for wrapping under a new device or
+     * passphrase. Generates a brand-new key ONLY when the vault has never been
+     * initialized; otherwise requires the existing vault key to already be
+     * unlocked in memory so existing vault notes can never be stranded.
      */
-    suspend fun getOrCreateVaultKeyForEnrollment(): ByteArray = withContext(Dispatchers.IO) {
-        synchronized(this@VaultKeyManager) {
-            vaultKey?.let { return@withContext it.copyOf() }
+    @Throws(VaultLockedException::class)
+    suspend fun getOrCreateVaultKeyForEnrollment(hasExistingPairedDevices: Boolean = false): ByteArray =
+        withContext(Dispatchers.IO) {
+            synchronized(this@VaultKeyManager) {
+                vaultKey?.let { return@withContext it.copyOf() }
+                val alreadyInitialized = prefs.getBoolean(KEY_VAULT_INITIALIZED, false) ||
+                    prefs.contains(KEY_VAULT_WRAP_PASSPHRASE) ||
+                    hasExistingPairedDevices
+                if (alreadyInitialized) {
+                    if (!prefs.getBoolean(KEY_VAULT_INITIALIZED, false)) {
+                        prefs.edit().putBoolean(KEY_VAULT_INITIALIZED, true).apply()
+                    }
+                    _sessionState.value = _sessionState.value.copy(isVaultInitialized = true)
+                    throw VaultLockedException()
+                }
+                val fresh = NoteCipher.generateKey()
+                prefs.edit().putBoolean(KEY_VAULT_INITIALIZED, true).apply()
+                vaultKey = fresh.copyOf()
+                _sessionState.value = _sessionState.value.copy(isVaultInitialized = true)
+                fresh
+            }
         }
-        // If a vault key was already bootstrapped in Keystore (before first device/passphrase),
-        // load it; otherwise mint a fresh 256-bit key.
-        val existingBootstrap = prefs.getString(KEY_VAULT_BOOTSTRAP, null)
-        val key = if (existingBootstrap != null) {
-            KeystoreAesCipher.decrypt(Base64.decode(existingBootstrap, Base64.NO_WRAP))
-        } else {
-            val fresh = NoteCipher.generateKey()
-            // Stored in Keystore only until at least one external unwrapper (device or passphrase) exists.
-            val encrypted = KeystoreAesCipher.encrypt(fresh)
-            prefs.edit().putString(KEY_VAULT_BOOTSTRAP, Base64.encodeToString(encrypted, Base64.NO_WRAP)).apply()
-            fresh
-        }
-        synchronized(this@VaultKeyManager) {
-            NoteCipher.wipe(vaultKey)
-            vaultKey = key.copyOf()
-        }
-        key
-    }
-
-    /** Once wrapped under a device or passphrase, drop any temporary bootstrap copy. */
-    fun clearBootstrapCopyIfPresent() {
-        if (prefs.contains(KEY_VAULT_BOOTSTRAP)) {
-            prefs.edit().remove(KEY_VAULT_BOOTSTRAP).apply()
-        }
-    }
 
     /** Called only after a verified BLE challenge-response handshake succeeds. */
     suspend fun unlockVaultWithDevice(
@@ -128,44 +137,73 @@ class VaultKeyManager(context: Context) {
         wrappedVaultKey: ByteArray,
         verifiedAt: Long = System.currentTimeMillis(),
     ): Boolean = withContext(Dispatchers.IO) {
+        val capturedGen = synchronized(this@VaultKeyManager) {
+            if (!_sessionState.value.appUnlocked) return@withContext false
+            sessionGeneration
+        }
         val wrapKey = NoteCipher.deriveDeviceWrapKey(rootSecret, deviceId)
+        var unwrapped: ByteArray? = null
         try {
-            val unwrapped = NoteCipher.unwrapKey(wrappedVaultKey, wrapKey, aad = "device:$deviceId")
+            unwrapped = NoteCipher.unwrapKey(wrappedVaultKey, wrapKey, aad = "device:$deviceId")
             synchronized(this@VaultKeyManager) {
+                if (sessionGeneration != capturedGen || !_sessionState.value.appUnlocked) {
+                    NoteCipher.wipe(unwrapped)
+                    return@withContext false
+                }
                 NoteCipher.wipe(vaultKey)
                 vaultKey = unwrapped
+                unwrapped = null // ownership transferred
+                _sessionState.value = _sessionState.value.copy(
+                    vaultUnlocked = true,
+                    isVaultInitialized = true,
+                    unlockMethod = VaultUnlockMethod.Proximity(deviceId, deviceName, verifiedAt),
+                )
             }
-            _sessionState.value = _sessionState.value.copy(
-                vaultUnlocked = true,
-                unlockMethod = VaultUnlockMethod.Proximity(deviceId, deviceName, verifiedAt),
-            )
             true
         } catch (_: Exception) {
+            NoteCipher.wipe(unwrapped)
             false
         } finally {
             NoteCipher.wipe(wrapKey)
         }
     }
 
-    /** Configures or rotates the fallback vault passphrase (independent of the app PIN). */
-    suspend fun setVaultPassphrase(passphrase: CharArray) = withContext(Dispatchers.IO) {
-        val currentVaultKey = getOrCreateVaultKeyForEnrollment()
+    /**
+     * Configures or rotates the fallback vault passphrase. Throws
+     * [VaultLockedException] if the vault was already initialized and is locked.
+     */
+    @Throws(VaultLockedException::class)
+    suspend fun setVaultPassphrase(
+        passphrase: CharArray,
+        hasExistingPairedDevices: Boolean = false,
+    ) = withContext(Dispatchers.IO) {
+        val capturedGen = synchronized(this@VaultKeyManager) {
+            if (!_sessionState.value.appUnlocked) throw VaultLockedException()
+            sessionGeneration
+        }
+        val currentVaultKey = getOrCreateVaultKeyForEnrollment(hasExistingPairedDevices)
         val derived = PinHasher.hash(passphrase)
         try {
             val wrapped = NoteCipher.wrapKey(currentVaultKey, derived.hash, aad = "passphrase-vault")
             val encWrapped = KeystoreAesCipher.encrypt(wrapped)
             val encSalt = KeystoreAesCipher.encrypt(derived.salt)
-            prefs.edit()
-                .putString(KEY_VAULT_WRAP_PASSPHRASE, Base64.encodeToString(encWrapped, Base64.NO_WRAP))
-                .putString(KEY_VAULT_PASSPHRASE_SALT, Base64.encodeToString(encSalt, Base64.NO_WRAP))
-                .putInt(KEY_VAULT_PASSPHRASE_ITERATIONS, derived.iterations)
-                .apply()
-            clearBootstrapCopyIfPresent()
-            _sessionState.value = _sessionState.value.copy(
-                vaultUnlocked = true,
-                unlockMethod = _sessionState.value.unlockMethod ?: VaultUnlockMethod.Passphrase,
-                hasVaultPassphrase = true,
-            )
+            synchronized(this@VaultKeyManager) {
+                if (sessionGeneration != capturedGen || !_sessionState.value.appUnlocked) {
+                    throw VaultLockedException()
+                }
+                prefs.edit()
+                    .putBoolean(KEY_VAULT_INITIALIZED, true)
+                    .putString(KEY_VAULT_WRAP_PASSPHRASE, Base64.encodeToString(encWrapped, Base64.NO_WRAP))
+                    .putString(KEY_VAULT_PASSPHRASE_SALT, Base64.encodeToString(encSalt, Base64.NO_WRAP))
+                    .putInt(KEY_VAULT_PASSPHRASE_ITERATIONS, derived.iterations)
+                    .apply()
+                _sessionState.value = _sessionState.value.copy(
+                    vaultUnlocked = true,
+                    isVaultInitialized = true,
+                    unlockMethod = _sessionState.value.unlockMethod ?: VaultUnlockMethod.Passphrase,
+                    hasVaultPassphrase = true,
+                )
+            }
         } finally {
             NoteCipher.wipe(currentVaultKey, derived.hash)
         }
@@ -173,6 +211,10 @@ class VaultKeyManager(context: Context) {
 
     /** Unlocks vault-tier notes using the fallback vault passphrase when no trusted device is nearby. */
     suspend fun unlockVaultWithPassphrase(passphrase: CharArray): Boolean = withContext(Dispatchers.IO) {
+        val capturedGen = synchronized(this@VaultKeyManager) {
+            if (!_sessionState.value.appUnlocked) return@withContext false
+            sessionGeneration
+        }
         val encWrapped = prefs.getString(KEY_VAULT_WRAP_PASSPHRASE, null) ?: return@withContext false
         val encSalt = prefs.getString(KEY_VAULT_PASSPHRASE_SALT, null) ?: return@withContext false
         val iterations = prefs.getInt(KEY_VAULT_PASSPHRASE_ITERATIONS, PinHasher.DEFAULT_ITERATIONS)
@@ -180,18 +222,26 @@ class VaultKeyManager(context: Context) {
         val salt = KeystoreAesCipher.decrypt(Base64.decode(encSalt, Base64.NO_WRAP))
         val wrapped = KeystoreAesCipher.decrypt(Base64.decode(encWrapped, Base64.NO_WRAP))
         val derived = PinHasher.hash(passphrase, salt = salt, iterations = iterations)
+        var unwrapped: ByteArray? = null
         try {
-            val unwrapped = NoteCipher.unwrapKey(wrapped, derived.hash, aad = "passphrase-vault")
+            unwrapped = NoteCipher.unwrapKey(wrapped, derived.hash, aad = "passphrase-vault")
             synchronized(this@VaultKeyManager) {
+                if (sessionGeneration != capturedGen || !_sessionState.value.appUnlocked) {
+                    NoteCipher.wipe(unwrapped)
+                    return@withContext false
+                }
                 NoteCipher.wipe(vaultKey)
                 vaultKey = unwrapped
+                unwrapped = null // ownership transferred
+                _sessionState.value = _sessionState.value.copy(
+                    vaultUnlocked = true,
+                    isVaultInitialized = true,
+                    unlockMethod = VaultUnlockMethod.Passphrase,
+                )
             }
-            _sessionState.value = _sessionState.value.copy(
-                vaultUnlocked = true,
-                unlockMethod = VaultUnlockMethod.Passphrase,
-            )
             true
         } catch (_: Exception) {
+            NoteCipher.wipe(unwrapped)
             false
         } finally {
             NoteCipher.wipe(derived.hash, salt, wrapped)
@@ -200,39 +250,48 @@ class VaultKeyManager(context: Context) {
 
     fun setAutoLockOnBackground(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_LOCK_BG, enabled).apply()
-        _sessionState.value = _sessionState.value.copy(autoLockOnBackground = enabled)
+        synchronized(this) {
+            _sessionState.value = _sessionState.value.copy(autoLockOnBackground = enabled)
+        }
     }
 
     /** Drops the vault key from memory while keeping the app open on standard notes. */
     fun lockVault() {
         synchronized(this) {
+            sessionGeneration++
             NoteCipher.wipe(vaultKey)
             vaultKey = null
+            _sessionState.value = _sessionState.value.copy(
+                vaultUnlocked = false,
+                unlockMethod = null,
+            )
         }
-        _sessionState.value = _sessionState.value.copy(
-            vaultUnlocked = false,
-            unlockMethod = null,
-        )
     }
 
     /** Drops both standard and vault keys from memory (e.g. backgrounding or manual lock). */
     fun lockAll() {
         synchronized(this) {
+            sessionGeneration++
             NoteCipher.wipe(standardKey, vaultKey)
             standardKey = null
             vaultKey = null
+            _sessionState.value = _sessionState.value.copy(
+                appUnlocked = false,
+                vaultUnlocked = false,
+                unlockMethod = null,
+            )
         }
-        _sessionState.value = _sessionState.value.copy(
-            appUnlocked = false,
-            vaultUnlocked = false,
-            unlockMethod = null,
-        )
     }
 
     suspend fun wipeAll() = withContext(Dispatchers.IO) {
-        lockAll()
-        prefs.edit().clear().apply()
-        _sessionState.value = VaultSessionState()
+        synchronized(this@VaultKeyManager) {
+            sessionGeneration++
+            NoteCipher.wipe(standardKey, vaultKey)
+            standardKey = null
+            vaultKey = null
+            prefs.edit().clear().commit()
+            _sessionState.value = VaultSessionState()
+        }
     }
 
     private fun loadOrCreateStandardKey(): ByteArray {
@@ -248,9 +307,8 @@ class VaultKeyManager(context: Context) {
 
     private companion object {
         const val PREFS_NAME = "deaddrop_vault_keys"
-        const val KEY_LOCAL_DEVICE_ID = "local_device_id"
         const val KEY_STANDARD_KEY = "standard_note_key"
-        const val KEY_VAULT_BOOTSTRAP = "vault_key_bootstrap"
+        const val KEY_VAULT_INITIALIZED = "vault_initialized"
         const val KEY_VAULT_WRAP_PASSPHRASE = "vault_wrap_passphrase"
         const val KEY_VAULT_PASSPHRASE_SALT = "vault_passphrase_salt"
         const val KEY_VAULT_PASSPHRASE_ITERATIONS = "vault_passphrase_iterations"

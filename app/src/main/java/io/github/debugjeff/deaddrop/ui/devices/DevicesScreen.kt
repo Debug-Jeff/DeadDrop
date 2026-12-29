@@ -7,10 +7,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -48,6 +46,7 @@ import io.github.debugjeff.deaddrop.ble.BleProximityVerifier
 import io.github.debugjeff.deaddrop.ble.ProximityState
 import io.github.debugjeff.deaddrop.data.PairedDeviceRepository
 import io.github.debugjeff.deaddrop.data.PairedDeviceSummary
+import io.github.debugjeff.deaddrop.data.RevokeDeviceResult
 import io.github.debugjeff.deaddrop.security.VaultSessionState
 import io.github.debugjeff.deaddrop.ui.theme.AccentBlue
 import io.github.debugjeff.deaddrop.ui.theme.GlassCard
@@ -79,6 +78,7 @@ fun DevicesScreen(
     val beaconStatus by beaconServer.status.collectAsStateWithLifecycle()
 
     var deviceToRevoke by remember { mutableStateOf<PairedDeviceSummary?>(null) }
+    var revokeBlockedMessage by remember { mutableStateOf<String?>(null) }
 
     val verifierPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -106,6 +106,16 @@ fun DevicesScreen(
                 Text(
                     text = "Proximity unlock uses a BLE challenge-response handshake — never signal strength alone.",
                     style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+
+        if (revokeBlockedMessage != null) {
+            item {
+                Text(
+                    text = revokeBlockedMessage!!,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = StatusError,
                 )
             }
         }
@@ -338,7 +348,10 @@ fun DevicesScreen(
                             tint = StatusError,
                             modifier = Modifier
                                 .size(24.dp)
-                                .clickable { deviceToRevoke = device },
+                                .clickable {
+                                    revokeBlockedMessage = null
+                                    deviceToRevoke = device
+                                },
                         )
                     }
                 }
@@ -347,29 +360,48 @@ fun DevicesScreen(
     }
 
     deviceToRevoke?.let { target ->
+        val isLastRecoveryWrapper = devices.size <= 1 && !session.hasVaultPassphrase
         AlertDialog(
             onDismissRequest = { deviceToRevoke = null },
             containerColor = SurfaceCard,
-            title = { Text("Revoke ${target.name}?", color = TextPrimary) },
+            title = {
+                Text(
+                    text = if (isLastRecoveryWrapper) "Cannot revoke last device" else "Revoke ${target.name}?",
+                    color = if (isLastRecoveryWrapper) StatusError else TextPrimary,
+                )
+            },
             text = {
                 Text(
-                    "This removes its shared root secret from this device. It will no longer be able to unlock your vault notes.",
+                    text = if (isLastRecoveryWrapper) {
+                        "This is the only remaining key that can unlock your vault notes. Pair another trusted device or set a vault recovery passphrase in Settings first."
+                    } else {
+                        "This removes its shared root secret from this device. It will no longer be able to unlock your vault notes."
+                    },
                     color = TextSecondary,
                 )
             },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        deviceToRevoke = null
-                        scope.launch { deviceRepository.removeDevice(target.id) }
-                    },
-                ) {
-                    Text("Revoke", color = StatusError)
+                if (!isLastRecoveryWrapper) {
+                    TextButton(
+                        onClick = {
+                            deviceToRevoke = null
+                            scope.launch {
+                                when (deviceRepository.removeDevice(target.id)) {
+                                    RevokeDeviceResult.Revoked -> revokeBlockedMessage = null
+                                    RevokeDeviceResult.BlockedLastRecoveryMethod -> {
+                                        revokeBlockedMessage = "Set a vault recovery passphrase or pair another device before revoking your last device."
+                                    }
+                                }
+                            }
+                        },
+                    ) {
+                        Text("Revoke", color = StatusError)
+                    }
                 }
             },
             dismissButton = {
                 TextButton(onClick = { deviceToRevoke = null }) {
-                    Text("Cancel", color = TextSecondary)
+                    Text(if (isLastRecoveryWrapper) "Understood" else "Cancel", color = TextSecondary)
                 }
             },
         )
