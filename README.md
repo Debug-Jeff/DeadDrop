@@ -1,50 +1,60 @@
 # DeadDrop
 
-A proximity-encrypted notes app for Android. Notes stay encrypted at rest and
-only unlock when a device you trust is nearby, verified through a
-cryptographic handshake rather than just Bluetooth signal strength.
+A proximity-encrypted notes app for Android. Notes stay encrypted at rest with
+AES-256-GCM, and vault-tier notes only decrypt in memory when a device you trust
+is nearby — verified through a cryptographic BLE challenge-response handshake
+rather than Bluetooth signal strength alone.
 
-No accounts, no cloud, no passwords. Trust is set up once between devices you
-own, in person.
+No accounts, no cloud, no proprietary Play Services (F-Droid friendly). Trust is
+set up once between devices you own, in person via QR code.
 
 ## How it works
 
-Bluetooth signal strength alone isn't a real security boundary, it can be
-faked or relayed. So proximity only triggers an unlock attempt. The actual
-check is cryptographic: paired devices share a secret once during setup,
-then independently derive short-lived keys and run a challenge-response
-handshake to prove they're both still holding that secret. A note only
-decrypts in memory after a successful handshake. It's never stored
-unencrypted on disk.
+Bluetooth signal strength alone isn't a real security boundary — it can be faked
+or relayed. So BLE discovery only triggers an unlock attempt. The actual check
+is cryptographic:
 
-## Status
-
-Early days. The core handshake logic is in place and tested. UI, device
-pairing, Bluetooth transport, and encrypted note storage are still being
-built.
+1. **In-person QR pairing:** Two devices exchange a one-time 256-bit `rootSecret`
+   (`deaddrop://pair?v=1&...`) and display a 4-group SHA-256 fingerprint to confirm
+   visually.
+2. **Rolling session keys:** Both devices independently derive 30-second session
+   keys via HKDF-Expand (`RollingKeyDerivation`) without ever transmitting keys.
+3. **BLE GATT challenge-response:** The vault phone connects over BLE GATT,
+   sends a fresh 32-byte random nonce, and verifies the companion device's
+   HMAC-SHA256 response in constant time (`HandshakeProtocol`).
+4. **Two-tier in-memory decryption:**
+   - **Standard notes** unlock after app-open biometric / PBKDF2 PIN auth.
+   - **Vault notes** stay redacted until a nearby paired device passes the BLE
+     handshake (or you enter your optional independent vault recovery passphrase).
+   - Keys are zeroed in memory when locking or backgrounding, `FLAG_SECURE`
+     blocks screenshots/recents previews, and Android cloud/device backups are
+     disabled.
 
 ## Project layout
 
 ```
 io.github.debugjeff.deaddrop/
-├── crypto/   key derivation and handshake logic
-├── ble/      Bluetooth scanning and proximity monitoring
-├── pairing/  QR based device pairing
-├── data/     local encrypted storage
-└── ui/       app screens
+├── crypto/    HKDF rolling keys, HMAC challenge-response, PBKDF2 PIN hashing, AES-256-GCM note cipher
+├── security/  AndroidKeyStore cipher, throttled PIN store, biometrics, in-memory VaultKeyManager
+├── data/      Room database (notes + paired devices), encrypted repositories
+├── pairing/   QR pairing URI protocol, pure-ZXing QR generator, CameraX + ZXing scanner
+├── ble/       BLE GATT Beacon Server (Prover) and Proximity Scanner/Client (Verifier)
+└── ui/        Obsidian + emerald-teal Compose UI (Splash, Onboarding, Auth, Notes, Editor, Devices, Settings)
 ```
 
 ## Building
 
-Android Studio, or from the command line:
+Requires Android 13 (SDK 33) or newer and JDK 21.
 
-```
+```sh
 ./gradlew testDebugUnitTest
-./gradlew assembleDebug
+./gradlew lintDebug assembleDebug
 ```
 
-Requires Android 13 (SDK 33) or newer.
+For signed release builds (Play Store / GitHub Releases / F-Droid reproducible builds),
+provide `keystore.properties` (git-ignored) or `DEADDROP_KEYSTORE_*` environment variables
+and run `./gradlew assembleRelease`.
 
 ## License
 
-MIT, see LICENSE.
+MIT, see [LICENSE](LICENSE).

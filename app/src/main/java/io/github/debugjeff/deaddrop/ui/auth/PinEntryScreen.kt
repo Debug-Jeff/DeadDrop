@@ -9,7 +9,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -19,7 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.debugjeff.deaddrop.security.PinRepository
-import kotlinx.coroutines.launch
+import io.github.debugjeff.deaddrop.security.PinVerifyResult
 import io.github.debugjeff.deaddrop.ui.components.MAX_PIN_LENGTH
 import io.github.debugjeff.deaddrop.ui.components.MIN_PIN_LENGTH
 import io.github.debugjeff.deaddrop.ui.components.PinDots
@@ -28,10 +30,13 @@ import io.github.debugjeff.deaddrop.ui.theme.PrimaryButton
 import io.github.debugjeff.deaddrop.ui.theme.SecondaryButton
 import io.github.debugjeff.deaddrop.ui.theme.StatusError
 import io.github.debugjeff.deaddrop.ui.theme.TextSecondary
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * App-open fallback when biometric auth fails or isn't available. Checks
- * against the app-specific PIN only - never the device's own lock PIN.
+ * against the app-specific PIN only - never the device's own lock PIN - and
+ * enforces progressive cooldown lockouts on repeated wrong attempts.
  */
 @Composable
 fun PinEntryScreen(
@@ -42,8 +47,27 @@ fun PinEntryScreen(
 ) {
     val scope = rememberCoroutineScope()
     var input by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
     var isVerifying by remember { mutableStateOf(false) }
+    var cooldownMs by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(Unit) {
+        cooldownMs = pinRepository.cooldownRemainingMillis()
+    }
+
+    LaunchedEffect(cooldownMs > 0L) {
+        while (cooldownMs > 0L) {
+            delay(1_000L)
+            cooldownMs = pinRepository.cooldownRemainingMillis()
+        }
+    }
+
+    val lockedOut = cooldownMs > 0L
+    val subtitle = when {
+        lockedOut -> "Too many attempts. Try again in ${(cooldownMs / 1000L) + 1}s"
+        errorMessage != null -> errorMessage!!
+        else -> "Your app PIN, not your device lock"
+    }
 
     Column(
         modifier = modifier
@@ -59,9 +83,9 @@ fun PinEntryScreen(
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = if (error) "Incorrect PIN, try again" else "Your app PIN, not your device lock",
+            text = subtitle,
             style = MaterialTheme.typography.bodyMedium,
-            color = if (error) StatusError else TextSecondary,
+            color = if (lockedOut || errorMessage != null) StatusError else TextSecondary,
             textAlign = TextAlign.Center,
         )
         Spacer(modifier = Modifier.height(32.dp))
@@ -69,27 +93,36 @@ fun PinEntryScreen(
         Spacer(modifier = Modifier.height(40.dp))
         PinKeypad(
             onDigit = { digit ->
-                if (input.length < MAX_PIN_LENGTH) {
+                if (!lockedOut && input.length < MAX_PIN_LENGTH) {
                     input += digit
-                    error = false
+                    errorMessage = null
                 }
             },
             onBackspace = { if (input.isNotEmpty()) input = input.dropLast(1) },
         )
         Spacer(modifier = Modifier.height(24.dp))
         PrimaryButton(
-            text = "Unlock",
-            enabled = input.length in MIN_PIN_LENGTH..MAX_PIN_LENGTH && !isVerifying,
+            text = if (isVerifying) "Checking..." else "Unlock",
+            enabled = !lockedOut && input.length in MIN_PIN_LENGTH..MAX_PIN_LENGTH && !isVerifying,
             onClick = {
                 val pin = input.toCharArray()
                 isVerifying = true
                 scope.launch {
-                    if (pinRepository.verifyPin(pin)) {
-                        onAuthenticated()
-                    } else {
-                        error = true
-                        input = ""
-                        isVerifying = false
+                    val result = pinRepository.verifyPinWithThrottle(pin)
+                    pin.fill('\u0000')
+                    when (result) {
+                        PinVerifyResult.Success -> onAuthenticated()
+                        is PinVerifyResult.Wrong -> {
+                            errorMessage = "Incorrect PIN (${result.attemptsRemainingBeforeCooldown} tries left)"
+                            input = ""
+                            isVerifying = false
+                        }
+                        is PinVerifyResult.Cooldown -> {
+                            cooldownMs = result.remainingMillis
+                            errorMessage = null
+                            input = ""
+                            isVerifying = false
+                        }
                     }
                 }
             },
