@@ -19,6 +19,7 @@ data class InMemoryNoteDraft(
     val noteId: Long?,
     val title: String,
     val content: String,
+    val tags: List<String> = emptyList(),
     val requiresProximity: Boolean,
 )
 
@@ -42,9 +43,21 @@ class DeadDropContainer private constructor(context: Context) {
         BleBeaconServer(appContext, pairedDeviceRepository)
 
     @Volatile var activeEditorDraft: InMemoryNoteDraft? = null
+    @Volatile private var suppressNextBgLock: Boolean = false
 
     fun clearEditorDraft() {
         activeEditorDraft = null
+    }
+
+    /** Prevents Immediate auto-lock when briefly opening the system SAF file picker. */
+    fun suppressNextBackgroundLock() {
+        suppressNextBgLock = true
+    }
+
+    fun consumeSuppressNextBackgroundLock(): Boolean {
+        val current = suppressNextBgLock
+        suppressNextBgLock = false
+        return current
     }
 
     /**

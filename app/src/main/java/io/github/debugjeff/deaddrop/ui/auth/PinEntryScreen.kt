@@ -43,6 +43,7 @@ fun PinEntryScreen(
     pinRepository: PinRepository,
     onAuthenticated: () -> Unit,
     onRetryBiometric: (() -> Unit)?,
+    onPanicWipe: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -113,15 +114,24 @@ fun PinEntryScreen(
                     when (result) {
                         PinVerifyResult.Success -> onAuthenticated()
                         is PinVerifyResult.Wrong -> {
-                            errorMessage = "Incorrect PIN (${result.attemptsRemainingBeforeCooldown} tries left)"
+                            val wipeWarn = result.attemptsRemainingBeforeWipe?.let {
+                                " · $it left before wipe"
+                            }.orEmpty()
+                            errorMessage = "Incorrect PIN (${result.attemptsRemainingBeforeCooldown} tries left$wipeWarn)"
                             input = ""
                             isVerifying = false
                         }
                         is PinVerifyResult.Cooldown -> {
                             cooldownMs = result.remainingMillis
-                            errorMessage = null
+                            errorMessage = result.attemptsRemainingBeforeWipe?.let {
+                                "$it attempts left before automatic vault wipe"
+                            }
                             input = ""
                             isVerifying = false
+                        }
+                        PinVerifyResult.WipeTriggered -> {
+                            input = ""
+                            onPanicWipe()
                         }
                     }
                 }

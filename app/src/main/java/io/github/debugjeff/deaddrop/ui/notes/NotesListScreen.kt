@@ -13,13 +13,13 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -32,6 +32,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.items as gridItems
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -103,6 +105,7 @@ fun NotesListScreen(
 ) {
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(NoteFilter.All) }
+    var selectedTag by rememberSaveable { mutableStateOf<String?>(null) }
     var gridMode by rememberSaveable { mutableStateOf(false) }
     var pendingDeleteId by remember { mutableStateOf<Long?>(null) }
 
@@ -122,24 +125,48 @@ fun NotesListScreen(
     val standardCount = remember(visibleNotes) { visibleNotes.count { !it.requiresProximity } }
     val vaultCount = remember(visibleNotes) { visibleNotes.count { it.requiresProximity } }
 
-    val filteredNotes = remember(visibleNotes, query, filter) {
-        val q = query.trim().lowercase()
+    val tagCounts = remember(visibleNotes) {
+        val counts = LinkedHashMap<String, Int>()
+        visibleNotes.filterIsInstance<NoteListItem.Unlocked>().forEach { note ->
+            note.tags.forEach { tag -> counts[tag] = (counts[tag] ?: 0) + 1 }
+        }
+        counts.entries
+            .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+            .map { it.key to it.value }
+    }
+
+    LaunchedEffect(tagCounts) {
+        if (selectedTag != null && tagCounts.none { it.first == selectedTag }) {
+            selectedTag = null
+        }
+    }
+
+    val filteredNotes = remember(visibleNotes, query, filter, selectedTag) {
+        val q = query.trim().lowercase().trimStart('#')
+        val activeTag = selectedTag
         visibleNotes.filter { item ->
             val matchesFilter = when (filter) {
                 NoteFilter.All -> true
                 NoteFilter.Standard -> !item.requiresProximity
                 NoteFilter.Vault -> item.requiresProximity
             }
+            val matchesTag = if (activeTag == null) {
+                true
+            } else {
+                item is NoteListItem.Unlocked && activeTag in item.tags
+            }
             val matchesQuery = if (q.isEmpty()) {
                 true
             } else {
                 when (item) {
                     is NoteListItem.Unlocked ->
-                        item.title.lowercase().contains(q) || item.content.lowercase().contains(q)
+                        item.title.lowercase().contains(q) ||
+                            item.content.lowercase().contains(q) ||
+                            item.tags.any { it.contains(q) }
                     is NoteListItem.VaultLocked -> "vault locked proximity".contains(q)
                 }
             }
-            matchesFilter && matchesQuery
+            matchesFilter && matchesTag && matchesQuery
         }
     }
 
@@ -216,7 +243,7 @@ fun NotesListScreen(
                         )
                         Box(modifier = Modifier.weight(1f)) {
                             if (query.isEmpty()) {
-                                Text("Search decrypted notes...", style = MaterialTheme.typography.bodyMedium)
+                                Text("Search notes or #tags...", style = MaterialTheme.typography.bodyMedium)
                             }
                             BasicTextField(
                                 value = query,
@@ -255,7 +282,7 @@ fun NotesListScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Animated filter pills with live counts
+            // Animated tier filter pills with live counts
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 NoteFilter.entries.forEach { tab ->
                     val selected = tab == filter
@@ -280,6 +307,61 @@ fun NotesListScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = if (selected) TextPrimary else TextSecondary,
                         )
+                    }
+                }
+            }
+
+            // Encrypted tag filter strip (only shows tags from currently decrypted notes)
+            if (tagCounts.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val allSelected = selectedTag == null
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (allSelected) StatusSuccess.copy(alpha = 0.2f) else SurfaceCard)
+                            .clickable { selectedTag = null }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tag,
+                                contentDescription = null,
+                                tint = if (allSelected) StatusSuccess else TextSecondary,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = "All tags",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (allSelected) TextPrimary else TextSecondary,
+                            )
+                        }
+                    }
+
+                    tagCounts.forEach { (tag, count) ->
+                        val active = selectedTag == tag
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) StatusSuccess.copy(alpha = 0.22f) else SurfaceCard)
+                                .clickable { selectedTag = if (active) null else tag }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = "#$tag · $count",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (active) StatusSuccess else TextSecondary,
+                            )
+                        }
                     }
                 }
             }
@@ -547,9 +629,42 @@ private fun UnlockedNoteCard(
                     Text(
                         text = note.content,
                         style = MaterialTheme.typography.bodyMedium,
-                        maxLines = if (compact) 4 else 2,
+                        maxLines = if (compact) 3 else 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+
+                if (note.tags.isNotEmpty()) {
+                    val visibleTags = note.tags.take(if (compact) 2 else 3)
+                    val overflow = note.tags.size - visibleTags.size
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        visibleTags.forEach { tag ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(StatusSuccess.copy(alpha = 0.14f))
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = "#$tag",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StatusSuccess,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (overflow > 0) {
+                            Text(
+                                text = "+$overflow",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                            )
+                        }
+                    }
                 }
 
                 Text(

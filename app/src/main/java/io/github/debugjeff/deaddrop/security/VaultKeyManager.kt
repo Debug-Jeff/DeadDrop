@@ -11,6 +11,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 
+enum class AutoLockTimeout(val label: String, val millis: Long) {
+    Immediate("Immediate", 0L),
+    OneMinute("1 min", 60_000L),
+    FiveMinutes("5 min", 300_000L),
+    FifteenMinutes("15 min", 900_000L),
+    Manual("Manual", -1L),
+    ;
+
+    companion object {
+        fun fromMillis(millis: Long): AutoLockTimeout =
+            entries.firstOrNull { it.millis == millis } ?: Immediate
+    }
+}
+
 sealed interface VaultUnlockMethod {
     data class Proximity(val deviceId: String, val deviceName: String, val verifiedAt: Long) : VaultUnlockMethod
     data object Passphrase : VaultUnlockMethod
@@ -23,6 +37,7 @@ data class VaultSessionState(
     val isVaultInitialized: Boolean = false,
     val hasVaultPassphrase: Boolean = false,
     val autoLockOnBackground: Boolean = true,
+    val autoLockTimeout: AutoLockTimeout = AutoLockTimeout.Immediate,
 )
 
 /** Thrown when attempting to add or rotate a vault wrapper while an existing vault is locked. */
@@ -47,13 +62,28 @@ class VaultKeyManager(context: Context) {
     @Volatile private var vaultKey: ByteArray? = null
     private var sessionGeneration: Long = 0L
 
+    private fun readAutoLockTimeout(): AutoLockTimeout {
+        if (prefs.contains(KEY_AUTO_LOCK_TIMEOUT_MS)) {
+            return AutoLockTimeout.fromMillis(prefs.getLong(KEY_AUTO_LOCK_TIMEOUT_MS, 0L))
+        }
+        return if (prefs.getBoolean(KEY_AUTO_LOCK_BG, true)) {
+            AutoLockTimeout.Immediate
+        } else {
+            AutoLockTimeout.Manual
+        }
+    }
+
     private val _sessionState = MutableStateFlow(
-        VaultSessionState(
-            isVaultInitialized = prefs.getBoolean(KEY_VAULT_INITIALIZED, false) ||
-                prefs.contains(KEY_VAULT_WRAP_PASSPHRASE),
-            hasVaultPassphrase = prefs.contains(KEY_VAULT_WRAP_PASSPHRASE),
-            autoLockOnBackground = prefs.getBoolean(KEY_AUTO_LOCK_BG, true),
-        ),
+        run {
+            val timeout = readAutoLockTimeout()
+            VaultSessionState(
+                isVaultInitialized = prefs.getBoolean(KEY_VAULT_INITIALIZED, false) ||
+                    prefs.contains(KEY_VAULT_WRAP_PASSPHRASE),
+                hasVaultPassphrase = prefs.contains(KEY_VAULT_WRAP_PASSPHRASE),
+                autoLockOnBackground = timeout != AutoLockTimeout.Manual,
+                autoLockTimeout = timeout,
+            )
+        },
     )
     val sessionState: StateFlow<VaultSessionState> = _sessionState.asStateFlow()
 
@@ -82,6 +112,7 @@ class VaultKeyManager(context: Context) {
 
     suspend fun unlockAppSession() = withContext(Dispatchers.IO) {
         val key = loadOrCreateStandardKey()
+        val timeout = readAutoLockTimeout()
         synchronized(this@VaultKeyManager) {
             NoteCipher.wipe(standardKey)
             standardKey = key
@@ -91,7 +122,8 @@ class VaultKeyManager(context: Context) {
                 isVaultInitialized = prefs.getBoolean(KEY_VAULT_INITIALIZED, false) ||
                     prefs.contains(KEY_VAULT_WRAP_PASSPHRASE),
                 hasVaultPassphrase = prefs.contains(KEY_VAULT_WRAP_PASSPHRASE),
-                autoLockOnBackground = prefs.getBoolean(KEY_AUTO_LOCK_BG, true),
+                autoLockOnBackground = timeout != AutoLockTimeout.Manual,
+                autoLockTimeout = timeout,
             )
         }
     }
@@ -249,9 +281,19 @@ class VaultKeyManager(context: Context) {
     }
 
     fun setAutoLockOnBackground(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_AUTO_LOCK_BG, enabled).apply()
+        setAutoLockTimeout(if (enabled) AutoLockTimeout.Immediate else AutoLockTimeout.Manual)
+    }
+
+    fun setAutoLockTimeout(timeout: AutoLockTimeout) {
+        prefs.edit()
+            .putLong(KEY_AUTO_LOCK_TIMEOUT_MS, timeout.millis)
+            .putBoolean(KEY_AUTO_LOCK_BG, timeout != AutoLockTimeout.Manual)
+            .apply()
         synchronized(this) {
-            _sessionState.value = _sessionState.value.copy(autoLockOnBackground = enabled)
+            _sessionState.value = _sessionState.value.copy(
+                autoLockOnBackground = timeout != AutoLockTimeout.Manual,
+                autoLockTimeout = timeout,
+            )
         }
     }
 
@@ -313,5 +355,6 @@ class VaultKeyManager(context: Context) {
         const val KEY_VAULT_PASSPHRASE_SALT = "vault_passphrase_salt"
         const val KEY_VAULT_PASSPHRASE_ITERATIONS = "vault_passphrase_iterations"
         const val KEY_AUTO_LOCK_BG = "auto_lock_bg"
+        const val KEY_AUTO_LOCK_TIMEOUT_MS = "auto_lock_timeout_ms"
     }
 }

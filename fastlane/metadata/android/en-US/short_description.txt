@@ -1,0 +1,1 @@
+Offline AES-256 encrypted notes with BLE proximity-gated vault tier.

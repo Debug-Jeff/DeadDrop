@@ -1,0 +1,6 @@
+• Initial v1.0.0 release of DeadDrop
+• Two-tier AES-256-GCM encrypted notes (Standard + BLE Proximity Vault)
+• Encrypted tags, tag filtering, grid/list toggle, and quick editor formatting
+• QR device pairing & animated BLE proximity radar verification
+• Passphrase-encrypted .deaddrop backup export/import via SAF
+• Configurable auto-lock timer and optional 10-attempt panic wipe

@@ -1,6 +1,7 @@
 package io.github.debugjeff.deaddrop
 
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -29,6 +30,8 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import io.github.debugjeff.deaddrop.data.NoteListItem
+import io.github.debugjeff.deaddrop.security.AutoLockTimeout
 import io.github.debugjeff.deaddrop.ui.auth.AuthScreen
 import io.github.debugjeff.deaddrop.ui.components.BottomDock
 import io.github.debugjeff.deaddrop.ui.components.MainTab
@@ -61,6 +64,7 @@ private object Routes {
 // BiometricPrompt (1.1.0 stable) requires a FragmentActivity host.
 class MainActivity : FragmentActivity() {
     private lateinit var container: DeadDropContainer
+    private var backgroundedAtElapsedMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -78,11 +82,36 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    override fun onStop() {
-        super.onStop()
-        if (!isChangingConfigurations && container.vaultKeyManager.sessionState.value.autoLockOnBackground) {
+    override fun onStart() {
+        super.onStart()
+        val elapsedSinceStop = if (backgroundedAtElapsedMs > 0L) {
+            SystemClock.elapsedRealtime() - backgroundedAtElapsedMs
+        } else {
+            0L
+        }
+        backgroundedAtElapsedMs = 0L
+        val timeout = container.vaultKeyManager.sessionState.value.autoLockTimeout
+        if (timeout.millis > 0L && elapsedSinceStop >= timeout.millis) {
             container.proximityVerifier.resetToIdle()
             container.vaultKeyManager.lockAll()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (isChangingConfigurations) return
+        if (container.consumeSuppressNextBackgroundLock()) return
+
+        val timeout = container.vaultKeyManager.sessionState.value.autoLockTimeout
+        when (timeout) {
+            AutoLockTimeout.Immediate -> {
+                container.proximityVerifier.resetToIdle()
+                container.vaultKeyManager.lockAll()
+            }
+            AutoLockTimeout.Manual -> Unit
+            else -> {
+                backgroundedAtElapsedMs = SystemClock.elapsedRealtime()
+            }
         }
     }
 
@@ -102,10 +131,33 @@ private fun DeadDropApp(container: DeadDropContainer) {
     val session by container.vaultKeyManager.sessionState.collectAsStateWithLifecycle()
     val notes by container.noteRepository.observeNotes().collectAsStateWithLifecycle(initialValue = emptyList())
     val devices by container.pairedDeviceRepository.observeDevices().collectAsStateWithLifecycle(initialValue = emptyList())
+    val availableTags = remember(notes) {
+        notes.filterIsInstance<NoteListItem.Unlocked>()
+            .flatMap { it.tags }
+            .distinct()
+            .sorted()
+    }
 
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.Notes) }
     var showVaultUnlockDialog by remember { mutableStateOf(false) }
     var isWiping by remember { mutableStateOf(false) }
+
+    fun triggerFullWipe() {
+        if (isWiping) return
+        isWiping = true
+        scope.launch {
+            try {
+                container.wipeAllData()
+                selectedTab = MainTab.Notes
+                navController.navigate(Routes.OnboardingWelcome) {
+                    popUpTo(navController.graph.findStartDestination().id) { inclusive = true }
+                    launchSingleTop = true
+                }
+            } finally {
+                isWiping = false
+            }
+        }
+    }
 
     fun goAfterAuth() {
         scope.launch {
@@ -169,7 +221,10 @@ private fun DeadDropApp(container: DeadDropContainer) {
             PinSetupScreen(onComplete = { goAfterAuth() })
         }
         composable(Routes.Auth) {
-            AuthScreen(onAuthenticated = { goAfterAuth() })
+            AuthScreen(
+                onAuthenticated = { goAfterAuth() },
+                onPanicWipe = { triggerFullWipe() },
+            )
         }
         composable(Routes.Main) {
             val glowAlignment = when (selectedTab) {
@@ -216,25 +271,11 @@ private fun DeadDropApp(container: DeadDropContainer) {
                                 session = session,
                                 pinRepository = container.pinRepository,
                                 keyManager = container.vaultKeyManager,
+                                noteRepository = container.noteRepository,
                                 deviceRepository = container.pairedDeviceRepository,
+                                onSuppressNextBackgroundLock = { container.suppressNextBackgroundLock() },
                                 onRequestVaultUnlock = { showVaultUnlockDialog = true },
-                                onWipeAll = {
-                                    if (!isWiping) {
-                                        isWiping = true
-                                        scope.launch {
-                                            try {
-                                                container.wipeAllData()
-                                                selectedTab = MainTab.Notes
-                                                navController.navigate(Routes.OnboardingWelcome) {
-                                                    popUpTo(navController.graph.findStartDestination().id) { inclusive = true }
-                                                    launchSingleTop = true
-                                                }
-                                            } finally {
-                                                isWiping = false
-                                            }
-                                        }
-                                    }
-                                },
+                                onWipeAll = { triggerFullWipe() },
                             )
                         }
                     }
@@ -260,6 +301,7 @@ private fun DeadDropApp(container: DeadDropContainer) {
                 noteId = null,
                 container = container,
                 session = session,
+                availableTags = availableTags,
                 onRequestVaultUnlock = { showVaultUnlockDialog = true },
                 onDone = { navController.popBackStack() },
             )
@@ -273,6 +315,7 @@ private fun DeadDropApp(container: DeadDropContainer) {
                 noteId = noteId,
                 container = container,
                 session = session,
+                availableTags = availableTags,
                 onRequestVaultUnlock = { showVaultUnlockDialog = true },
                 onDone = { navController.popBackStack() },
             )

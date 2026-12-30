@@ -19,14 +19,19 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckBox
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material.icons.rounded.Title
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -45,9 +50,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import io.github.debugjeff.deaddrop.DeadDropContainer
 import io.github.debugjeff.deaddrop.InMemoryNoteDraft
+import io.github.debugjeff.deaddrop.crypto.TagCodec
 import io.github.debugjeff.deaddrop.data.NoteListItem
 import io.github.debugjeff.deaddrop.security.VaultSessionState
 import io.github.debugjeff.deaddrop.ui.components.DeadDropSheet
@@ -74,6 +81,7 @@ fun NoteEditorScreen(
     noteId: Long?,
     container: DeadDropContainer,
     session: VaultSessionState,
+    availableTags: List<String> = emptyList(),
     onRequestVaultUnlock: () -> Unit,
     onDone: () -> Unit,
 ) {
@@ -94,22 +102,51 @@ fun NoteEditorScreen(
     }
     var title by remember(noteId) { mutableStateOf(matchingDraft?.title.orEmpty()) }
     var content by remember(noteId) { mutableStateOf(matchingDraft?.content.orEmpty()) }
+    var tags by remember(noteId) { mutableStateOf(matchingDraft?.tags.orEmpty()) }
+    var showTagInput by remember(noteId) { mutableStateOf(false) }
+    var tagInput by remember(noteId) { mutableStateOf("") }
     var requiresProximity by remember(noteId) { mutableStateOf(matchingDraft?.requiresProximity ?: false) }
     var isDirty by remember(noteId) { mutableStateOf(matchingDraft != null) }
     var isSaving by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    fun syncDraft(nextTitle: String = title, nextContent: String = content, nextVault: Boolean = requiresProximity) {
+    fun syncDraft(
+        nextTitle: String = title,
+        nextContent: String = content,
+        nextTags: List<String> = tags,
+        nextVault: Boolean = requiresProximity,
+    ) {
         if (loadState == EditorLoadState.Ready) {
             isDirty = true
             container.activeEditorDraft = InMemoryNoteDraft(
                 noteId = noteId,
                 title = nextTitle,
                 content = nextContent,
+                tags = nextTags,
                 requiresProximity = nextVault,
             )
         }
+    }
+
+    fun addTag(raw: String) {
+        if (loadState != EditorLoadState.Ready || isSaving) return
+        val normalized = TagCodec.normalizeTag(raw) ?: return
+        val updated = TagCodec.normalizeTags(tags + normalized)
+        if (updated != tags) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            tags = updated
+            syncDraft(nextTags = updated)
+        }
+        tagInput = ""
+    }
+
+    fun removeTag(tag: String) {
+        if (loadState != EditorLoadState.Ready || isSaving) return
+        val updated = tags.filterNot { it == tag }
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        tags = updated
+        syncDraft(nextTags = updated)
     }
 
     fun appendSnippet(snippet: String) {
@@ -129,6 +166,7 @@ fun NoteEditorScreen(
             is NoteListItem.Unlocked -> {
                 title = loaded.title
                 content = loaded.content
+                tags = loaded.tags
                 requiresProximity = loaded.requiresProximity
                 isDirty = false
                 errorMessage = null
@@ -149,6 +187,11 @@ fun NoteEditorScreen(
     val editable = loadState == EditorLoadState.Ready && !isSaving
     val wordCount = remember(content) {
         content.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
+    }
+    val suggestedTags = remember(availableTags, tags) {
+        TagCodec.normalizeTags(availableTags + TagCodec.SUGGESTED_TAGS)
+            .filterNot { it in tags }
+            .take(8)
     }
 
     AmbientBackground(glowAlignment = Alignment.TopEnd) {
@@ -311,6 +354,153 @@ fun NoteEditorScreen(
                             )
                         }
 
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        // Encrypted tag pills + inline "+ Tag" composer
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            tags.forEach { tag ->
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(StatusSuccess.copy(alpha = 0.16f))
+                                        .clickable(enabled = editable) { removeTag(tag) }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = "#$tag",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StatusSuccess,
+                                    )
+                                    if (editable) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Remove tag $tag",
+                                            tint = StatusSuccess.copy(alpha = 0.8f),
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (editable && tags.size < TagCodec.MAX_TAGS_PER_NOTE) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (showTagInput) AccentBlue.copy(alpha = 0.24f) else SurfaceCard)
+                                        .clickable { showTagInput = !showTagInput }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (showTagInput) Icons.Rounded.Tag else Icons.Rounded.Add,
+                                        contentDescription = "Add tag",
+                                        tint = if (showTagInput) TextPrimary else TextSecondary,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Text(
+                                        text = if (tags.isEmpty()) "Add tag" else "Tag",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (showTagInput) TextPrimary else TextSecondary,
+                                    )
+                                }
+                            }
+                        }
+
+                        if (editable && showTagInput && tags.size < TagCodec.MAX_TAGS_PER_NOTE) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(SurfaceCard)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tag,
+                                    contentDescription = null,
+                                    tint = StatusSuccess,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Box(modifier = Modifier.weight(1f)) {
+                                    if (tagInput.isEmpty()) {
+                                        Text(
+                                            text = "Type tag name (e.g. keys, work)...",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = TextSecondary.copy(alpha = 0.6f),
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = tagInput,
+                                        onValueChange = { raw ->
+                                            if (raw.contains(',') || raw.contains('\n')) {
+                                                raw.split(',', '\n').forEach(::addTag)
+                                            } else {
+                                                tagInput = raw.take(TagCodec.MAX_TAG_LENGTH)
+                                            }
+                                        },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                        keyboardActions = KeyboardActions(onDone = { addTag(tagInput) }),
+                                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = TextPrimary),
+                                        cursorBrush = SolidColor(StatusSuccess),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                if (tagInput.isNotBlank()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(StatusSuccess.copy(alpha = 0.22f))
+                                            .clickable { addTag(tagInput) }
+                                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = "Add",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = StatusSuccess,
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (suggestedTags.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    suggestedTags.forEach { suggestion ->
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(SurfaceCard.copy(alpha = 0.85f))
+                                                .clickable { addTag(suggestion) }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        ) {
+                                            Text(
+                                                text = "+ #$suggestion",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TextSecondary,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         Spacer(modifier = Modifier.height(14.dp))
 
                         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -372,6 +562,12 @@ fun NoteEditorScreen(
                         onRequestVaultUnlock()
                         return@PrimaryButton
                     }
+                    // Commit any pending typed tag before encrypting
+                    val finalTags = if (tagInput.isNotBlank()) {
+                        TagCodec.normalizeTags(tags + tagInput)
+                    } else {
+                        tags
+                    }
                     isSaving = true
                     scope.launch {
                         val savedId = container.noteRepository.saveNote(
@@ -379,6 +575,7 @@ fun NoteEditorScreen(
                             title = title,
                             content = content,
                             requiresProximity = requiresProximity,
+                            tags = finalTags,
                         )
                         isSaving = false
                         if (savedId != null) {
