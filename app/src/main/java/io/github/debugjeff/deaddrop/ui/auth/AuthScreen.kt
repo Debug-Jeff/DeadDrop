@@ -26,7 +26,10 @@ import io.github.debugjeff.deaddrop.ui.theme.AmbientBackground
  * screen credential.
  */
 @Composable
-fun AuthScreen(onAuthenticated: () -> Unit) {
+fun AuthScreen(
+    onAuthenticated: () -> Unit,
+    onPanicWipe: () -> Unit = {},
+) {
     val context = LocalContext.current
     val activity = remember(context) { context as FragmentActivity }
     val authenticator = remember(activity) { BiometricAuthenticator(activity) }
@@ -51,6 +54,7 @@ fun AuthScreen(onAuthenticated: () -> Unit) {
             PinEntryScreen(
                 pinRepository = pinRepository,
                 onAuthenticated = onAuthenticated,
+                onPanicWipe = onPanicWipe,
                 onRetryBiometric = {
                     showPinFallback = false
                     attempt++

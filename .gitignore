@@ -17,6 +17,7 @@ Thumbs.db
 *.jks
 *.keystore
 key.properties
+keystore.properties
 
 # local env/secrets
 .env

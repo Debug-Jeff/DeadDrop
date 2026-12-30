@@ -19,6 +19,8 @@ data class NoteEntity(
     val titleIv: ByteArray,
     val encryptedContent: ByteArray,
     val contentIv: ByteArray,
+    val encryptedTags: ByteArray? = null,
+    val tagsIv: ByteArray? = null,
     val requiresProximity: Boolean = false,
     val createdAt: Long,
     val updatedAt: Long,

@@ -1,0 +1,9 @@
+DeadDrop is an offline-first encrypted notes app for Android with zero internet permissions, zero telemetry, and a hardware-inspired proximity vault tier.
+
+Key features:
+• Two security tiers: Standard notes (biometric or app PIN) and Vault notes (decrypted only after a BLE challenge-response handshake with a paired companion device, or via an optional recovery passphrase).
+• Authenticated encryption: Every note title, body, and tag is encrypted at rest with AES-256-GCM using unique 96-bit random IVs and per-field AAD.
+• Encrypted tags & search: Organize notes with encrypted #tags, filter chips, staggered 2-column grid or list layouts, and quick Markdown-style formatting tools.
+• Configurable auto-lock & panic wipe: Choose Immediate, 1 min, 5 min, 15 min, or Manual lock timers, plus optional automatic wipe after 10 wrong PIN attempts.
+• Passphrase-encrypted offline backups (.deaddrop): Export and restore authenticated AES-256-GCM archives via Android's system file picker without ever touching the cloud.
+• 100% FOSS & F-Droid ready: Pure ZXing QR pairing, CameraX scanning, and AndroidX Biometric — zero proprietary Play Services or ML Kit dependencies.
